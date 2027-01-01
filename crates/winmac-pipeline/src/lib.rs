@@ -11,7 +11,7 @@
 
 mod cache;
 
-pub use cache::{Cache, make_dir};
+pub use cache::{Cache, make_dir, take_last_entry};
 
 /// A deterministic transformation of one input into one output.
 pub trait Converter: Send + Sync {

@@ -308,6 +308,8 @@ pub(crate) struct Module {
     pub lane_reads: Vec<(V, V)>,
     /// Whether the thread group is one console wave, so that what a wave's lanes hold alike all its threads do.
     pub one_wave: bool,
+    /// The thread group's size and the group-shared dwords the program has, for [`opt::BITS`].
+    pub lds_shape: Option<([u32; 3], u32)>,
 }
 
 impl Module {
@@ -424,6 +426,17 @@ impl Module {
         self.constant(ty, Const::Aggregate(ids))
     }
 
+    /// The [`Module::fast_math_flags`] of a float operation on `a` and `b`: none beside a constant that is infinite or
+    /// no number. Programs multiply by infinity for a hard limit (saturated: 1 above zero, else 0), and Metal's compiler
+    /// takes a fast operation with infinity as undefined, so the limit was lost (8cb27ccf2d50c606).
+    fn float_flags(&self, a: V, b: V) -> u64 {
+        let endless = |v: V| match v {
+            V::Const(i) => matches!(self.consts[i as usize].1, Const::Float(x) if x & 0x7F80_0000 == 0x7F80_0000),
+            _ => false,
+        };
+        if endless(a) || endless(b) { 0 } else { self.fast_math_flags }
+    }
+
     /// The value of an integer constant; `None` for anything else.
     pub fn int_value(&self, v: V) -> Option<i64> {
         match v {
@@ -433,6 +446,78 @@ impl Module {
             },
             _ => None,
         }
+    }
+
+    /// Raw IEEE-754 bits of a constant `f32` (either a `Const::Float` or a
+    /// bitcast of a 32-bit integer constant).
+    pub fn f32_bits(&self, v: V) -> Option<u32> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(bits) => Some(bits),
+                _ => None,
+            },
+            V::Inst(idx) => match self.insts[idx as usize].op {
+                Op::Cast(Cast::Bitcast, inner)
+                    if matches!(self.types[self.insts[idx as usize].ty.0 as usize], TypeDef::Float) =>
+                {
+                    self.int_value(inner).map(|k| k as u32)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether `v` may be constant-folded by the host compiler (so hardware
+    /// DAZ assumptions must not be relied on for it).
+    pub fn maybe_constant(&self, v: V) -> bool {
+        fn walk(m: &Module, v: V, seen: &mut HashMap<V, bool>) -> bool {
+            let V::Inst(i) = v else { return true };
+            if let Some(&r) = seen.get(&v) {
+                return r;
+            }
+            if seen.len() > 256 {
+                return true;
+            }
+            seen.insert(v, true);
+            let mut all = |vs: &[V]| vs.iter().all(|&x| walk(m, x, seen));
+            let r = match &m.insts[i as usize].op {
+                Op::Bin(_, a, b) | Op::Cmp(_, a, b) => all(&[*a, *b]),
+                Op::Cast(_, a) | Op::Extract(a, _) => all(&[*a]),
+                Op::Select(c, t, f) => all(&[*c, *t, *f]),
+                Op::Call(f, args) => {
+                    let name = &m.funcs[*f as usize].name;
+                    ["unary.", "binary.", "tertiary."]
+                        .iter()
+                        .any(|k| name.starts_with(&format!("dx.op.{k}")))
+                        && all(args)
+                }
+                Op::Phi(_) => true,
+                _ => false,
+            };
+            seen.insert(v, r);
+            r
+        }
+        walk(self, v, &mut HashMap::new())
+    }
+
+    /// Whether `v` is an `Add`, `Sub`, `Mul`, or `dx.op.tertiary` opcode 46
+    /// (`FMad`) of type `ty` whose operands are all runtime (not
+    /// `maybe_constant`).
+    pub fn arith_of_unknowns(&self, v: V, ty: Ty) -> bool {
+        let V::Inst(i) = v else { return false };
+        let inst = &self.insts[i as usize];
+        let args = match &inst.op {
+            Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b) => vec![*a, *b],
+            Op::Call(f, args)
+                if self.funcs[*f as usize].name.starts_with("dx.op.tertiary.")
+                    && args.first().and_then(|&op| self.int_value(op)) == Some(46) =>
+            {
+                args[1..].to_vec()
+            }
+            _ => return false,
+        };
+        inst.ty == ty && !args.iter().any(|&a| self.maybe_constant(a))
     }
 
     #[cfg(test)]
@@ -1847,8 +1932,9 @@ impl Module {
                 match &inst.op {
                     Op::Bin(op, a, b) => {
                         let is_fp = matches!(self.types[inst.ty.0 as usize], TypeDef::Float | TypeDef::Half);
-                        if is_fp && self.fast_math_flags != 0 {
-                            w.record(2, &[rel(*a), rel(*b), *op as u64, self.fast_math_flags]);
+                        let flags = if is_fp { self.float_flags(*a, *b) } else { 0 };
+                        if flags != 0 {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, flags]);
                         } else {
                             w.record(2, &[rel(*a), rel(*b), *op as u64]);
                         }
@@ -2253,6 +2339,19 @@ mod tests {
         assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 1);
         assert_eq!(signed(-3), 7);
         assert_eq!(signed(2), 4);
+    }
+
+    #[test]
+    fn an_operation_with_infinity_is_not_fast() {
+        let mut m = Module { fast_math_flags: 0x19, ..Default::default() };
+        let [one, inf, less, nan] = [1.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN].map(|x| m.f32(x.to_bits()));
+        assert_eq!(m.float_flags(one, one), 0x19);
+        for v in [inf, less, nan] {
+            assert_eq!([m.float_flags(v, one), m.float_flags(one, v)], [0, 0]);
+        }
+        // A whole number with the same bits is none.
+        let whole = m.i32(0x7F80_0000);
+        assert_eq!(m.float_flags(whole, one), 0x19);
     }
 
     /// A structured shader's shape: `stages` if/else diamonds in a row, each

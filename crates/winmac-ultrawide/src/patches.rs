@@ -462,9 +462,7 @@ fn memory_only(o: &Options, hud_at: Option<usize>, pages_at: Option<usize>) -> V
         c.extend(hex("4889f148c1e110e8")); // mov rcx, rsi ; shl rcx, 16 ; call
         c.extend(rel(0x5eb2780, AT + c.len() + 4));
         p.push((AT, hex("b890120000be602c0000480f45f089f1c1e110e8bc9e1604"), c));
-        for d in [0x2473fa4, 0x247407c, 0x24740ef, 0x5eb2790] {
-            p.push((d, rel(0x75eaee0, d + 4).to_vec(), rel(at, d + 4).to_vec()));
-        }
+        p.extend(page_references(at));
     }
     let cave = fit_cave();
     p.push((FIT_CAVE, vec![0; cave.len()], cave));
@@ -513,6 +511,58 @@ pub const HUD_MEM: usize = 0x8000;
 const HUD_CODE: usize = 0x4000;
 /// Bytes for the moved page array of the page pool (its qword per 64 KB page; 0x20000 pages = 8 GB).
 pub const PAGES_MEM: usize = 0x100000;
+
+fn page_references(at: usize) -> [Patch; 4] {
+    [0x2473fa4, 0x247407c, 0x24740ef, 0x5eb2790]
+        .map(|d| (d, rel(0x75eaee0, d + 4).to_vec(), rel(at, d + 4).to_vec()))
+}
+
+// Standard Series X display modes keep the original 32-bit shift and Series S/X
+// selection; only the X page count is raised, after all four array users move.
+fn standard_pages(at: usize, count: u32) -> Option<Vec<Patch>> {
+    if count <= 0x2c60 || count > u32::MAX >> 16 || count as usize > PAGES_MEM / 8 {
+        return None;
+    }
+    let mut list = page_references(at).to_vec();
+    let old = hex("b890120000be602c0000480f45f089f1c1e110e8bc9e1604");
+    let mut new = old.clone();
+    new[6..10].copy_from_slice(&count.to_le_bytes());
+    list.push((0x1d488ac, old, new));
+    Some(list)
+}
+
+/// Allocate a process-lifetime read/write page table near the mapped image for
+/// raising the Series X page-pool count in standard 16:9 modes.
+/// The caller verifies every original site before applying the returned edits.
+#[cfg(windows)]
+pub fn series_x_pages(base: usize, size: usize, count: u32) -> Option<Vec<Patch>> {
+    let bytes = (count as usize).checked_mul(8)?;
+    standard_pages(0, count)?;
+    let table = near_addresses(base, size, bytes).find_map(|a| {
+        // SAFETY: reserve and commit new data pages only, never replace a mapping.
+        let p = unsafe { VirtualAlloc(a as *mut c_void, bytes, 0x3000, 0x04) };
+        (!p.is_null()).then_some(p as usize)
+    })?;
+    standard_pages(table.wrapping_sub(base), count)
+}
+
+#[test]
+fn standard_page_array_moves_before_count() {
+    for at in [0x10000000, 0usize.wrapping_sub(0x100000)] {
+        let edits = standard_pages(at, 16384).unwrap();
+        assert_eq!(edits.len(), 5);
+        for (rva, _, new) in &edits[..4] {
+            let disp = i32::from_le_bytes(new[..].try_into().unwrap());
+            assert_eq!((rva + 4).wrapping_add_signed(disp as isize), at);
+        }
+        let (_, old, new) = &edits[4];
+        assert_eq!(&old[..6], &new[..6]);
+        assert_eq!(&new[6..10], &16384u32.to_le_bytes());
+        assert_eq!(&old[10..], &new[10..]);
+    }
+    assert!(standard_pages(0, 0x2c60).is_none());
+    assert!(standard_pages(0, 65536).is_none());
+}
 // Every instruction that loads UI_SIZE (+0 or +4) through a rip-relative operand, with its bytes.
 const HUD_SITES: [(usize, &str); 66] = [(0x323910E, "4c8d350fe80906"), (0x323911C, "4c8d2505e80906"), (0x5B6D756, "488d15cba17603"), (0x5B6D7BF, "488d0d5ea17603"),(0x1204CA, "c5fa2a0552741b09"), (0x1204E1, "c5f22a0d3f741b09"), (0x20B464, "c5f96e05bcc40c09"), (0x20B46C, "c4e3792205aec40c0901"), (0x73C7C0, "c5fa2a055cb1b908"), (0x73C7C8, "c5f22a0d58b1b908"), (0x961776, "8b05ac619708"), (0x96177C, "448b0da1619708"), (0xCAB820, "8b05fec06208"), (0xCAB828, "8b05fac06208"), (0x156B7A7, "c5fa2a0575c1d607"), (0x156B7D7, "c5f22a0d49c1d607"), (0x17C0BFA, "3b05246db107"), (0x17C0C08, "3b051a6db107"), (0x1833FE3, "c5f22a0d3d39aa07"), (0x1833FED, "c5fa2a052f39aa07"), (0x1A4B883, "c5f96e0599c08807"), (0x1A4B88F, "c4e37922058fc0880701"), (0x1EDB02D, "8b0df5c83f07"), (0x1EDB046, "8b05d8c83f07"), (0x1EDC2B4, "448b0d6db63f07"), (0x1EDC2BB, "448b0562b63f07"), (0x1FB4E38, "8b35e62a3207"), (0x1FB4E3E, "8b2de42a3207"), (0x23402DD, "c5f96e053f76f906"), (0x23402F3, "c4e37922352b76f90601"), (0x25D3945, "8b05dd3fd006"), (0x25D394B, "448b0dd23fd006"), (0x25EFAD0, "8b054e7ece06"), (0x25EFAE0, "8b05427ece06"), (0x2627EEF, "8b052ffaca06"), (0x2627EF5, "8b0d2dfaca06"), (0x27F6BC7, "8b35570dae06"), (0x27F6BCD, "8b3d550dae06"), (0x28C0794, "c5f22a058871a106"), (0x28C07B1, "c5f22a0d6f71a106"), (0x28EDCBB, "c5f96e05619c9e06"), (0x28EDD00, "c4e37922051e9c9e0601"), (0x28FDE4A, "8b1dd89a9d06"), (0x28FDE50, "8b2dce9a9d06"), (0x32BCF46, "c5fa2a05d6a90106"), (0x32BCF56, "c5f22a0dcaa90106"), (0x32BE26D, "c5f22a05af960106"), (0x32BE275, "c5f22a0dab960106"), (0x3A00051, "c5f96e05cb788d05"), (0x3A00086, "c4e379220598788d0501"), (0x3C2DD60, "c5fa2a05bc9b6a05"), (0x3C2DD68, "c5f22a0db89b6a05"), (0x4F21F00, "8b05225a3b04"), (0x4F21F10, "8b050e5a3b04"), (0x5B67ADC, "448b0d45fe7603"), (0x5B67AE3, "448b053afe7603"), (0x5B67BBA, "448b0d67fd7603"), (0x5B67BC1, "448b055cfd7603"), (0x5B6D9CA, "c5fa2a35529f7603"), (0x5B6D9D2, "c5fa2a3d4e9f7603"), (0x5BC2A2C, "8b1df24e7103"), (0x5BC2A32, "8b2df04e7103"), (0x5BFA640, "8b05ded26d03"), (0x5BFA648, "448b05d9d26d03"), (0x5EFBD20, "8b05febb3d03"), (0x5EFBD28, "8b05fabb3d03")];
 
@@ -584,16 +634,13 @@ fn hud_stubs(w: u32, h: u32, k: f64, at: usize) -> (Vec<u8>, Vec<Patch>) {
     a.b("58c3").l("chk_y").b("58c3");
     // HUD_UPDATE entry: hud/minimap wrappers run the original with this thread's id in a free slot.
     let upd = "5657534883ec30";
-    // Pause map overlays (see pause_map) were given the target map size ((w, h) on Series X, (3840, 2160) on CNF
-    // Series S) before their movie existed: while the movie viewport (movie +0xa8, ints) is still the scaled size,
+    // Pause map overlays (see pause_map) were given the native map size (Series X only) before their movie existed: while the movie viewport (movie +0xa8, ints) is still the scaled size,
     // flag the viewport for re-apply (+0xcc |= 0x40).
     let (sw, sh) = (r(w as f64 * k), r(h as f64 * k));
     let pair = |x: u32, y: u32| (x as f32).to_bits() as u64 | ((y as f32).to_bits() as u64) << 32;
     a.l("upd").b("4c8b91a0000000").b("49bb").c.extend(pair(w, h).to_le_bytes());
-    a.cmp0(SERIES_S_UI).j("0f84", "upd_chk")
-        .cmp_b(SETTINGS_APPLY, 0x41).j("0f84", "upd_hash")
-        .b("49bb").c.extend(pair(3840, 2160).to_le_bytes());
-    a.l("upd_chk").b("4d39da").j("0f85", "upd_hash") // mov r10, [rcx+0xa0]; cmp r10, r11; jne
+    a.cmp0(SERIES_S_UI).j("0f85", "upd_hash");
+    a.b("4d39da").j("0f85", "upd_hash") // mov r10, [rcx+0xa0]; cmp r10, r11; jne
         .b("4c8b91c0000000").b("4d85d2").j("0f84", "upd_hash").b("49bb").c.extend((sw as u64 | (sh as u64) << 32).to_le_bytes());
     a.b("4d399aa8000000").j("0f85", "upd_hash").b("8089cc00000040"); // cmp [movie+0xa8], (sw, sh) ints; jne; or byte [rcx+0xcc], 0x40
     a.l("upd_hash").hud_hash(true, "upd_hud", "upd_orig")
@@ -660,9 +707,6 @@ fn hud_stubs(w: u32, h: u32, k: f64, at: usize) -> (Vec<u8>, Vec<Patch>) {
 // of the cursor, which the ring's UI binding reads) while every game reader of it gets camera (native) px.
 /// Set on Series S, where the UI (pause map included) is drawn into its own plane: UI-sized, scaled to the screen.
 const SERIES_S_UI: usize = 0xA9438F4;
-/// `frame_settings_mgr_apply` (stock prologue `41 57`: push r15). Forks like CNF detour it to force `uiResolution` to
-/// 3840x2160 on Series S, in which case the pause map overlays project in 3840x2160 instead of the scaled UI size.
-const SETTINGS_APPLY: usize = 0x1D70C40;
 const MAP_CAM: (usize, &str) = (0xACA563, "c4e36921c310"); // vinsertps xmm0, xmm2, xmm3, 0x10: SetWindow (w, h)
 const MAP_OVERLAYS: (usize, &str) = (0x2A60E7D, "c4e34121f610"); // vinsertps xmm6, xmm7, xmm6, 0x10: overlay size
 const MAP_WINDOW: (usize, &str) = (0x1833EA0, "5657534883ec50"); // map window from the UI size (pause map) or constants
@@ -705,21 +749,15 @@ fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32
         j.resize(bytes.len() / 2, 0x90);
         p.push((site, hex(bytes), j));
     };
-    // The original vinsertps, then xmm0 / xmm6 low pair (sw, sh) -> (w, h) on Series X; on Series S keep (sw, sh)
-    // unless the fork detoured SETTINGS_APPLY to force 3840x2160 (CNF), in which case map to (3840, 2160).
-    for (site, x, sx, set, done) in [
-        (MAP_CAM, 0, "cam_s", "cam_set", "cam_done"),
-        (MAP_OVERLAYS, 6, "ovl_s", "ovl_set", "ovl_done"),
-    ] {
+    // The original vinsertps, then xmm0 / xmm6 low pair (sw, sh) -> (w, h) on Series X; Series S keeps (sw, sh).
+    for (site, x, done) in [(MAP_CAM, 0, "cam_done"), (MAP_OVERLAYS, 6, "ovl_done")] {
         hook(a, site);
         a.b(site.1).b("9c5051").b(if x == 0 { "c4e1f97ec0" } else { "c4e1f97ef0" }) // pushfq; push rax; push rcx; vmovq rax, xmm
             .b("48b9").c.extend(pair(sw, sh).to_le_bytes());
         a.b("4839c8").j("0f85", done) // cmp rax, rcx; jne done
-            .cmp0(SERIES_S_UI).j("0f85", sx)
+            .cmp0(SERIES_S_UI).j("0f85", done)
             .b("48b8").c.extend(pair(w, h).to_le_bytes());
-        a.j("e9", set).l(sx).cmp_b(SETTINGS_APPLY, 0x41).j("0f84", done)
-            .b("48b8").c.extend(pair(3840, 2160).to_le_bytes());
-        a.l(set).b(if x == 0 { "c4e3f922c000" } else { "c4e3c922f000" }).l(done).b("59589d").b("e9").to(site.0 + site.1.len() / 2);
+        a.b(if x == 0 { "c4e3f922c000" } else { "c4e3c922f000" }).l(done).b("59589d").b("e9").to(site.0 + site.1.len() / 2);
     }
     // Store: UI px -> 16:9-stage px (3840x2160, shown at scale s and offset o). Map renderer and readers: stage px -> camera px.
     hook(a, CURSOR_X);
@@ -727,23 +765,17 @@ fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32
     hook(a, CURSOR_Y);
     a.b("c5fa104b04").j("c5f25c0d", "map_oy").j("c5f2590d", "map_is").b("e9").to(CURSOR_Y.0 + 5);
     hook(a, CURSOR_DRAW);
-    // Camera px = stage px + offset, times (w/sw, h/sh) on Series X; on Series S keep UI px unless CNF forced 3840x2160.
-    a.b("c5fb1006").j("c5f85905", "map_s").j("c5f85805", "map_o").b("9c").cmp0(SERIES_S_UI).j("0f85", "draw_s")
-        .j("c5f85905", "map_f").j("e9", "draw_done")
-        .l("draw_s").cmp_b(SETTINGS_APPLY, 0x41).j("0f84", "draw_done").j("c5f85905", "map_fs")
+    // Camera px = stage px + offset, times (w/sw, h/sh) on Series X; Series S keeps UI px.
+    a.b("c5fb1006").j("c5f85905", "map_s").j("c5f85805", "map_o").b("9c").cmp0(SERIES_S_UI).j("0f85", "draw_done")
+        .j("c5f85905", "map_f")
         .l("draw_done").b("9d").b("488d542440c5f82902").b("e9").to(CURSOR_DRAW.0 + 13);
-    const READ_S: [(&str, &str); 5] = [
-        ("rd_s0", "rd_d0"), ("rd_s1", "rd_d1"), ("rd_s2", "rd_d2"), ("rd_s3", "rd_d3"), ("rd_s4", "rd_d4"),
-    ];
+    const READ_S: [&str; 5] = ["rd_s0", "rd_s1", "rd_s2", "rd_s3", "rd_s4"];
     for (i, (site, bytes, x, cam)) in CURSOR_READS.into_iter().enumerate() {
         hook(a, (site, bytes));
         a.b(bytes).j(if x == 0 { "c5f85905" } else { "c5c85935" }, "map_s").j(if x == 0 { "c5f85805" } else { "c5c85835" }, "map_o");
         if cam {
             let mul = if x == 0 { "c5f85905" } else { "c5c85935" };
-            a.b("9c").cmp0(SERIES_S_UI).j("0f85", READ_S[i].0)
-                .j(mul, "map_f").j("e9", READ_S[i].1)
-                .l(READ_S[i].0).cmp_b(SETTINGS_APPLY, 0x41).j("0f84", READ_S[i].1).j(mul, "map_fs")
-                .l(READ_S[i].1).b("9d");
+            a.b("9c").cmp0(SERIES_S_UI).j("0f85", READ_S[i]).j(mul, "map_f").l(READ_S[i]).b("9d");
         }
         a.b("e9").to(site + 8);
     }
@@ -755,10 +787,7 @@ fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32
         .b("4c8b93349a0100").b("49bb").c.extend(pair(sw, sh).to_le_bytes()); // mov r10, [rbx+0x19a34]; mov r11, (sw, sh)
     a.b("4d39da").j("0f85", "mw_done") // cmp r10, r11; jne done
         .b("48ba").c.extend(pair(w, h).to_le_bytes());
-    a.cmp0(SERIES_S_UI).j("0f84", "mw_set")
-        .cmp_b(SETTINGS_APPLY, 0x41).j("0f84", "mw_done")
-        .b("48ba").c.extend(pair(3840, 2160).to_le_bytes());
-    a.l("mw_set");
+    a.cmp0(SERIES_S_UI).j("0f85", "mw_done");
     for (off, next) in [("28990100", "mw_n1"), ("80990100", "mw_done")] {
         a.b("488b8b").b(off).b("4885c9").j("0f84", next) // mov rcx, [rbx+0x198f0+0x38 / 0x90]; test rcx, rcx; jz
             .b("4c3999a0000000").j("0f85", next) // cmp [rcx+0xa0], r11; jne
@@ -775,8 +804,6 @@ fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32
     a.c.extend([0; 8]);
     a.l("map_f");
     for v in [w as f64 / sw as f64, h as f64 / sh as f64, 1.0, 1.0] { a.c.extend(f32b(v)); }
-    a.l("map_fs");
-    for v in [3840.0 / sw as f64, 2160.0 / sh as f64, 1.0, 1.0] { a.c.extend(f32b(v)); }
     // Below 16:9 (or a UI under 2160 high) the stage is shown smaller than 3840x2160: the cursor ring sat at s x its spot.
     let s = (sw as f64).min(sh as f64 * 16.0 / 9.0) / 3840.0;
     a.l("map_s");
@@ -889,11 +916,24 @@ pub fn ui_size(o: &Options) -> Option<(u32, u32)> {
     Some(hud_k(o).map_or(res, |k| ((res.0 as f64 * k).round() as u32, (res.1 as f64 * k).round() as u32)))
 }
 
+/// The patches of `o`'s output size; `fit_pools`: Series S's pools as that size needs them (`crate::pools`).
+pub(crate) fn sized(o: &Options, read: Read, fit_pools: bool) -> Option<Vec<Patch>> {
+    let Some(res) = o.res else {
+        return Some(Vec::new());
+    };
+    let ui = ui_size(o).unwrap_or(res);
+    let mut p = resolution(res, ui, pool_px(o), o.hosted, read)?;
+    if fit_pools {
+        crate::pools::fit(&mut p, o, ui);
+    }
+    Some(p)
+}
+
 pub fn patch_list(o: &Options, read: Read) -> Result<Vec<Patch>, Vec<usize>> {
-    let mut p = Vec::new();
-    if let Some(res) = o.res {
-        let ui = ui_size(o).unwrap_or(res);
-        p.extend(resolution(res, ui, pool_px(o), o.hosted, read).ok_or_else(Vec::new)?);
+    let fit_pools = crate::pools::wanted(&|name| std::env::var(name).ok());
+    let mut p = sized(o, read, fit_pools).ok_or_else(Vec::new)?;
+    if fit_pools && let Some(line) = crate::pools::line(&p) {
+        eprintln!("{line}");
     }
     if let Some(scale) = o.fov {
         p.extend(fov(scale, read).ok_or_else(Vec::new)?);
@@ -1148,14 +1188,44 @@ mod tests {
         assert!(!usable.is_empty() && usable.iter().all(|a| *a < HIGH_BASE), "nothing fits above: {:#x?}", usable.first());
     }
 
+    /// Where this system stops handing out memory. Windows goes up to `USER_END`; Wine on macOS stops lower, so
+    /// the top is found by asking.
+    #[cfg(windows)]
+    fn top_of_memory() -> usize {
+        let fits = |at: usize| {
+            // SAFETY: reserves a fresh block or fails, and releases only the block it got.
+            unsafe {
+                let p = super::VirtualAlloc(at as *mut _, 0x10000, 0x2000, 0x01); // reserve, no access
+                !p.is_null() && VirtualFree(p, 0, 0x8000) != 0 // release
+            }
+        };
+        if fits(USER_END - 0x100_0000) {
+            return USER_END;
+        }
+        let (mut low, mut high) = (0x7000_0000_0000usize, USER_END);
+        while high - low > 0x10000 {
+            let mid = (low + (high - low) / 2) & !0xffff;
+            if fits(mid) { low = mid } else { high = mid }
+        }
+        high
+    }
+
+    #[cfg(windows)]
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualFree(address: *mut std::ffi::c_void, bytes: usize, kind: u32) -> i32;
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_game_at_the_top_of_the_address_space_still_gets_its_memory() {
         // A header with only the image size; alloc_near reads nothing else.
         let size = super::BUILDS[0].1;
         let read = |rva: usize, _: usize| Some(match rva { 0x3c => 0x80u32, 0xd0 => size, _ => 0 }.to_le_bytes().to_vec());
-        let at = super::alloc_near(HIGH_BASE, &read, super::HUD_MEM).expect("memory near the game");
-        assert!(at + super::HUD_MEM <= HIGH_BASE);
+        // As close to the top as the game was at HIGH_BASE.
+        let base = top_of_memory() - (USER_END - HIGH_BASE);
+        let at = super::alloc_near(base, &read, super::HUD_MEM).expect("memory near the game");
+        assert!(at + super::HUD_MEM <= base);
         let byte = at as *mut u8;
         // SAFETY: the block just allocated, and nothing else has it.
         unsafe {
@@ -1233,6 +1303,19 @@ mod tests {
         o.res = Some((3840, 2160));
         assert_eq!(super::ui_size(&o), Some((3840, 2160)));
         assert!(!has_map(&o));
+    }
+
+    /// WinMac detours `frame_settings_mgr_apply` itself (motion blur, frame rate), so its bytes say nothing about the UI
+    /// size: a Series S pause map that read them mapped 3840x2400 UI px to 3840x2160 and picked above the pointer (#493).
+    #[test]
+    fn pause_map_ignores_the_settings_detour() {
+        let o = crate::options::Options { res: Some((1728, 1080)), ..Default::default() };
+        let cmp_at = |at: usize, c: &[u8]| c.windows(7).enumerate().any(|(i, w)| {
+            w[..2] == [0x80, 0x3d] && (at + i + 7).wrapping_add_signed(i32::from_le_bytes(w[2..6].try_into().unwrap()) as isize) == 0x1D70C40
+        });
+        let patches = super::memory_only(&o, Some(0xB100000), None);
+        assert!(patches.iter().any(|p| p.0 == super::MAP_CAM.0));
+        assert!(!patches.iter().any(|p| cmp_at(p.0, &p.2)));
     }
 
     #[test]

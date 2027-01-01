@@ -76,6 +76,7 @@ fn host_shader(stage: &'static str, hw_stage: winmac_shader::HwStage, bytes: &[u
         },
         used: Vec::new(),
         format: false,
+        program: None,
     }));
     shader
 }

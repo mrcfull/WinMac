@@ -510,8 +510,6 @@ float rad_luma(int2 rp) {
     float lc = ok ? luma(rc) : 0.0;
     return lc / max(1.0, lc / 20.0);
 }
-groupshared float3 tg_l[32];
-groupshared float3 tg_p[32];
 [numthreads(8, 4, 1)]
 void main(uint3 at : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
     float2 size = float2(width, height);
@@ -559,18 +557,16 @@ void main(uint3 at : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
         p = float3(ray * z_new, z_new);
     }
     cells_out.Store4(pi * 16, asuint(float4(p, p.z * p.z)));
-    uint li = gtid.y * 8u + gtid.x;
-    tg_l[li] = cells[at.y * CX + at.x].rgb;
-    tg_p[li] = p;
-    GroupMemoryBarrierWithGroupSync();
+    // The group's points are read back from the buffer: Wine's compiler has no indexed groupshared memory.
+    DeviceMemoryBarrierWithGroupSync();
     if ((gtid.x == 0u || gtid.x == 4u) && gtid.y == 0u) {
         float3 l_sum = 0.0;
         float2 ray_sum = 0.0;
         float w_sum = 0.0, w_max = 0.0, logz_sum = 0.0;
         for (uint dy = 0u; dy < 4u; dy++)
             for (uint dx = 0u; dx < 4u; dx++) {
-                uint k = dy * 8u + gtid.x + dx;
-                float3 cl = tg_l[k], cp = tg_p[k];
+                uint k = (at.y + dy) * CX + at.x + dx;
+                float3 cl = cells[k].rgb, cp = cells[CELLS + 1 + k].xyz;
                 float lw = luma(cl) + 1e-3;
                 l_sum += lw * cl;
                 ray_sum += lw * (cp.xy / max(cp.z, 1e-4));

@@ -9,6 +9,10 @@
 //! a 256x256 height map (R32_FLOAT, `f41`) and displacement map
 //! (R32G32_FLOAT, `f16`), its min/max passes a 64x64 R32G32_FLOAT and a
 //! 128x128 R16G16_UINT (`f36`) texture, and its CPU code samples all four.
+//! It also reads the 256x256 R8_UNORM (`f61`) map around the player (128 is
+//! calm) and the river tables, 64x64 R8G8_UINT (`f50`), 2048x128 and 4096x64
+//! R8_UINT (`f62`) and 4096x64 R16_UINT (`f57`); without them every pool and
+//! river pulls what floats in it steadily one way.
 //! Without them, in the mission after the boat cutscene the boat sinks into
 //! a pit in the water and the mission fails.
 //!
@@ -24,9 +28,8 @@
 //! 3. once the list has run (`Host::finish`: after the copy-back of
 //!    buffers, before the lists' work for after and their bottom-of-pipe
 //!    writes, so before any fence of the title's moves past it), the texels
-//!    are tiled into the console's layout (`winmac_formats`
-//!    `Layout::tile`, the inverse of the detile `crate::texture` uploads
-//!    with) and written into the texture's title memory as the layer writes
+//!    are tiled into the console's layout (`Layout::tile`, or `tile_water`
+//!    for the opt-in XOR height map) and written into the texture's title memory as the layer writes
 //!    its other results there (`crate::list::read_back`,
 //!    `crate::shadow::Shadow::copy_back`): `crate::watch::writing` around a
 //!    kernel copy (`crate::host::write_mapped`), so nothing faults on a
@@ -40,8 +43,8 @@
 //! The title's and uploads nothing.
 //!
 //! `WINMAC_TEXTURE_BACK=256x256f41,256x256f16,64x64f16,128x128f36`: the
-//! water's four kinds, as `<width>x<height>f<DXGI format>` separated by
-//! commas. `1` (or `on`) stands for the same four. Unset,
+//! water's nine kinds, as `<width>x<height>f<DXGI format>` separated by
+//! commas. `1` (or `on`) stands for the same nine. Unset,
 //! empty, `0` or `off`: nothing is copied back, and nothing here runs but
 //! one check of a stored value per texture bound for unordered access. A
 //! value with an entry not of that form turns it off, with a warning.
@@ -51,8 +54,8 @@
 //! unmapped pages under it ([`Ticket`]: looked at, and the release held off,
 //! while the write is made); when a page of its memory is not committed
 //! (the read of the bytes the texels do not cover fails); and when its
-//! layout cannot be tiled (XOR modes: refused when noted, logged once per
-//! kind). The bytes written are the texture's console layout, which lies
+//! layout cannot be tiled (XOR modes except the height map and the calm
+//! map, which `WINMAC_WATER_XOR=0` leaves out with the river tables). The bytes written are the texture's console layout, which lies
 //! inside the memory the texture was given when the title made it
 //! committed or placed (`crate::resource::title_texture`).
 //!
@@ -73,6 +76,9 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use crate::console::Console;
+use winmac_formats::texture::{Desc, Dimension, Error, Swizzle};
+
 #[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -82,8 +88,11 @@ use crate::object::This;
 /// A title texture's width, height and DXGI format number.
 pub(crate) type Kind = (u64, u32, u32);
 
-/// The water's four kinds, and what `1` stands for.
-const WATER: &str = "256x256f41,256x256f16,64x64f16,128x128f36";
+/// The water's nine kinds, and what `1` stands for.
+const WATER: &str = "256x256f41,256x256f16,64x64f16,128x128f36,256x256f61,64x64f50,2048x128f62,4096x64f62,4096x64f57";
+
+/// Those of [`WATER`] that rivers and pools need, left out with `WINMAC_WATER_XOR=0`.
+const RIVERS: [Kind; 5] = [(256, 256, 61), (64, 64, 50), (2048, 128, 62), (4096, 64, 62), (4096, 64, 57)];
 
 /// The kinds value `value` of `WINMAC_TEXTURE_BACK` names (none: off), or
 /// the first entry not understood.
@@ -117,6 +126,10 @@ fn describe(&(w, h, f): &Kind) -> String {
         16 => " (R32G32_FLOAT)",
         36 => " (R16G16_UINT)",
         41 => " (R32_FLOAT)",
+        61 => " (R8_UNORM)",
+        50 => " (R8G8_UINT)",
+        62 => " (R8_UINT)",
+        57 => " (R16_UINT)",
         _ => "",
     };
     format!("{w}x{h} f{f}{name}")
@@ -136,10 +149,26 @@ fn start_line(kinds: &[Kind]) -> String {
 #[cfg(test)]
 static FORCED: AtomicBool = AtomicBool::new(false);
 
-/// Turns the water's kinds on for a test, or back to the environment's.
+/// The water's kinds are on for a test while it holds this, then the environment's again. One test at a time: the
+/// first to end would turn them off for the other.
 #[cfg(test)]
-pub(crate) fn force(on: bool) {
-    FORCED.store(on, Ordering::Relaxed);
+pub(crate) struct Forced {
+    _alone: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+pub(crate) fn forced() -> Forced {
+    static ALONE: Mutex<()> = Mutex::new(());
+    let forced = Forced { _alone: ALONE.lock().unwrap_or_else(|e| e.into_inner()) };
+    FORCED.store(true, Ordering::Relaxed);
+    forced
+}
+
+#[cfg(test)]
+impl Drop for Forced {
+    fn drop(&mut self) {
+        FORCED.store(false, Ordering::Relaxed);
+    }
 }
 
 /// The kinds copied back, read once.
@@ -152,7 +181,7 @@ fn kinds() -> &'static [Kind] {
     static KINDS: OnceLock<Vec<Kind>> = OnceLock::new();
     KINDS.get_or_init(|| {
         let value = crate::title_defaults::switch("WINMAC_TEXTURE_BACK");
-        parse(value.as_deref()).unwrap_or_else(|entry| {
+        let mut kinds = parse(value.as_deref()).unwrap_or_else(|entry| {
             tracing::warn!(
                 value = value.as_deref().unwrap_or_default(),
                 entry,
@@ -160,8 +189,19 @@ fn kinds() -> &'static [Kind] {
                  (the water's: {WATER}), or 1 for those: nothing is copied back"
             );
             Vec::new()
-        })
+        });
+        if !water_xor() {
+            kinds.retain(|k| !RIVERS.contains(k));
+        }
+        kinds
     })
+}
+
+/// Rivers and pools ([`RIVERS`], the height map's console layout and cleared targets), on unless
+/// `WINMAC_WATER_XOR=0`: without them moving water pushes everything in it one way (#468, #382).
+pub(crate) fn water_xor() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WINMAC_WATER_XOR").as_deref().map(str::trim) != Ok("0"))
 }
 
 /// Whether some kind is copied back.
@@ -340,6 +380,63 @@ pub(crate) struct Sub {
     depth: u32,
 }
 
+// #468: four 128x128 blocks. Assume zero separate pipe/bank XOR;
+// the 64 KiB alignment alone does not establish that.
+const WATER_HEIGHT: Desc = Desc {
+    dimension: Dimension::Tex2d,
+    width: 256,
+    height: 256,
+    depth: 1,
+    mips: 1,
+    element_bytes: 4,
+    block: 1,
+    samples: 1,
+    swizzle: Swizzle::SW_64KB_R_X,
+};
+
+fn water_height(kind: Kind, desc: Desc, at: usize) -> bool {
+    kind == (256, 256, 41) && desc == WATER_HEIGHT && at.is_multiple_of(65536)
+}
+
+#[cfg(windows)]
+fn can_tile(layout: &winmac_formats::texture::Layout, kind: Kind, at: usize) -> bool {
+    layout.addressable() || (water_height(kind, layout.desc, at) && water_xor())
+}
+
+fn tile_water(console: Console, tiled: &mut [u8], linear: &[u8], pitch: usize) -> Result<(), Error> {
+    if pitch < 1024 || linear.len() < 255 * pitch + 1024 || tiled.len() < 256 * 1024 {
+        return Err(Error::TooSmall);
+    }
+    // GFX10.3 SW_64K_R_X, 1 sample, RB+, 4 bytes per element. Each
+    // coordinate bit toggles these byte-address bits. X0:X1 are contiguous
+    // (copy four floats at once); X7 and Y7 also select the 64 KiB block.
+    const fn axis<const N: usize>(bits: &[usize]) -> [usize; N] {
+        let mut offsets = [0; N];
+        let mut i = 1;
+        while i < N {
+            offsets[i] = offsets[i & (i - 1)] ^ bits[i.trailing_zeros() as usize];
+            i += 1;
+        }
+        offsets
+    }
+    // Profile assumptions from #468: S has 8 pipes and 4 packers, X has 32 and 8.
+    static S_X: [usize; 64] = axis(&[0x40, 0x800, 0x200, 0x2400, 0x4100, 0x18000]);
+    static S_Y: [usize; 256] = axis(&[0x10, 0x20, 0x80, 0x1000, 0x300, 0x400, 0x8100, 0x24000]);
+    static X_X: [usize; 64] = axis(&[0x40, 0x2000, 0x200, 0x800, 0x1400, 0x18100]);
+    static X_Y: [usize; 256] = axis(&[0x10, 0x20, 0x80, 0x4000, 0x300, 0x400, 0x8800, 0x20100]);
+    let (cols, rows) = match console {
+        Console::SeriesS => (&S_X, &S_Y),
+        Console::SeriesX => (&X_X, &X_Y),
+    };
+    for (row, &y) in linear.chunks(pitch).zip(rows) {
+        for (run, &x) in row.as_chunks::<16>().0.iter().zip(cols) {
+            let at = x ^ y;
+            tiled[at..at + 16].copy_from_slice(run);
+        }
+    }
+    Ok(())
+}
+
 /// Tiles the subresources `subs` (in subresource order, `mips` per array
 /// slice) of read-back buffer `mapped` into `tiled`, the texture's title
 /// memory as it was read, as `layout` lays them out: what no subresource
@@ -364,6 +461,12 @@ fn tile_all(
             .saturating_mul(s.depth as usize)
             .min(mapped.len() - from);
         let linear = &mapped[from..from + len];
+        if layout.desc == WATER_HEIGHT {
+            if mips != 1 || subs.len() != 1 || s.rows != 256 || s.depth != 1 {
+                return Err((Error::Invalid, mip, slice));
+            }
+            return tile_water(crate::console::current(), tiled, linear, pitch).map_err(|e| (e, mip, slice));
+        }
         layout
             .tile(tiled, mip, slice, linear, pitch, pitch * s.rows as usize)
             .map_err(|e| (e, mip, slice))?;
@@ -425,7 +528,7 @@ impl Target {
             refused(format_args!("no console layout of one plane inside its memory"));
             return None;
         };
-        if !layout.addressable() {
+        if !can_tile(&layout, kind, at) {
             refused(format_args!("its layout ({:?}) cannot be tiled", layout.desc.swizzle));
             return None;
         }
@@ -659,6 +762,9 @@ fn land_raw(
         return;
     }
     let mut tiled = vec![0u8; ticket.end - ticket.at];
+    // `WINMAC_DIRECT_TEXTURES`: a texture in the GPU's order there ends, its bytes in the console's again, before
+    // they are read and written in the console's.
+    crate::metal::direct::overwritten(ticket.at, tiled.len());
     // The bytes no subresource covers keep the title's; a page not
     // committed fails the read, and nothing lands.
     if !crate::host::read_into(ticket.at as *const u8, &mut tiled) {
@@ -682,6 +788,14 @@ fn land_raw(
     }
 }
 
+/// [`land_raw`] of the first level alone, `linear` its rows of `pitch` bytes, over a texture of one slice.
+#[cfg(all(test, windows))]
+pub(crate) fn land_first_level(layout: &winmac_formats::texture::Layout, at: usize, linear: &[u8], pitch: u32) {
+    let sub = Sub { offset: 0, pitch, rows: linear.len() as u32 / pitch, depth: 1 };
+    let ticket = TICKETS.track(1, at, at + layout.size as usize);
+    land_raw(&ticket, layout, layout.desc.mips, &[sub], linear.as_ptr() as usize, linear.len());
+}
+
 /// A Metal texture written by shaders/passes that will be copied back into
 /// tiled title memory when its command-list segment closes.
 #[cfg(windows)]
@@ -701,11 +815,17 @@ impl MetalTarget {
                 tracing::warn!(kind = describe(&kind), ?resource, "a texture of a kind copied back is not: {why}");
             }
         };
+        if texture.over_memory() {
+            refused(format_args!("it lies in title memory itself (WINMAC_DIRECT_TEXTURES)"));
+            return None;
+        }
         if crate::metal::format::has_depth(texture.format) || crate::metal::format::has_stencil(texture.format) {
             refused(format_args!("a depth/stencil texture"));
             return None;
         }
-        if !crate::metal::format::holds_title_texels(texture.format, crate::resource::pc_format(texture.console_format)) {
+        // mac (`WINMAC_METAL_SMALL_ATOMICS`): one kept as R32Uint goes back through its twin of the title's format.
+        let own = texture.small_format().unwrap_or(texture.format);
+        if !crate::metal::format::holds_title_texels(own, crate::resource::pc_format(texture.console_format)) {
             refused(format_args!("texels of another size than its memory's (a B4G4R4A4 target made RGBA8)"));
             return None;
         }
@@ -713,7 +833,7 @@ impl MetalTarget {
             refused(format_args!("no console layout of one plane inside its memory"));
             return None;
         };
-        if !layout.addressable() {
+        if !can_tile(&layout, kind, at) {
             refused(format_args!("its layout ({:?}) cannot be tiled", layout.desc.swizzle));
             return None;
         }
@@ -849,6 +969,8 @@ pub(crate) fn record_metal(
     if element == 0 {
         return None;
     }
+    // mac (`WINMAC_METAL_SMALL_ATOMICS`): one kept as R32Uint goes back through its twin of the title's format.
+    let from = if t.small_format().is_some() { t.small_twin()?.handle } else { t.handle };
     let mut subs = Vec::with_capacity((mips * slices) as usize);
     let mut total = 0u64;
     for _slice in 0..slices {
@@ -876,13 +998,21 @@ pub(crate) fn record_metal(
             (b.handle, b.cpu)
         }
     };
+    if from != t.handle {
+        for slice in 0..slices {
+            for mip in 0..mips {
+                t.record_small_sync(true, mip, slice, stream);
+            }
+        }
+        stream.barrier();
+    }
     for slice in 0..slices {
         for mip in 0..mips {
             let s = subs[(slice * mips + mip) as usize];
             let mip_w = (t.width >> mip).max(1);
             let mip_h = (t.height >> mip).max(1);
             let image = u64::from(s.pitch) * u64::from(s.rows);
-            stream.download(t.handle, mip, slice, [0, 0, 0], [mip_w, mip_h, 1], buf_handle, s.offset, u64::from(s.pitch), image);
+            stream.download(from, mip, slice, [0, 0, 0], [mip_w, mip_h, 1], buf_handle, s.offset, u64::from(s.pitch), image);
         }
     }
     count(RECORDED, 1);
@@ -933,16 +1063,26 @@ fn write_title(at: usize, bytes: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use winmac_formats::texture::{Dimension, Error, Swizzle, Texture, TextureDesc};
+    use winmac_formats::texture::{Texture, TextureDesc};
 
     #[test]
     fn the_switch_names_its_kinds() {
-        let water = vec![(256, 256, 41), (256, 256, 16), (64, 64, 16), (128, 128, 36)];
+        let water = vec![
+            (256, 256, 41),
+            (256, 256, 16),
+            (64, 64, 16),
+            (128, 128, 36),
+            (256, 256, 61),
+            (64, 64, 50),
+            (2048, 128, 62),
+            (4096, 64, 62),
+            (4096, 64, 57),
+        ];
         for off in [None, Some(""), Some(" 0 "), Some("OFF")] {
             assert_eq!(parse(off), Ok(Vec::new()), "{off:?}");
         }
         assert_eq!(parse(Some(WATER)), Ok(water.clone()));
-        // `1` is the same four, not none.
+        // `1` is the same nine, not none.
         assert_eq!(parse(Some("1")), Ok(water.clone()));
         assert_eq!(parse(Some("on")), Ok(water));
         assert_eq!(parse(Some(" 64x64F16 , 128X128f36,64x64f16, ")), Ok(vec![(64, 64, 16), (128, 128, 36)]));
@@ -958,7 +1098,9 @@ mod tests {
         let line = start_line(&parse(Some("1")).unwrap());
         assert!(line.contains("copied back"), "{line}");
         assert!(line.ends_with(
-            "256x256 f41 (R32_FLOAT), 256x256 f16 (R32G32_FLOAT), 64x64 f16 (R32G32_FLOAT), 128x128 f36 (R16G16_UINT)"
+            "256x256 f41 (R32_FLOAT), 256x256 f16 (R32G32_FLOAT), 64x64 f16 (R32G32_FLOAT), 128x128 f36 (R16G16_UINT), \
+             256x256 f61 (R8_UNORM), 64x64 f50 (R8G8_UINT), 2048x128 f62 (R8_UINT), 4096x64 f62 (R8_UINT), \
+             4096x64 f57 (R16_UINT)"
         ));
     }
 
@@ -1085,8 +1227,51 @@ mod tests {
         assert!(matches!(tile_all(&layout, 3, &subs, short, &mut again), Err((Error::TooSmall, 2, 0))));
     }
 
-    /// A pipe and bank XOR mode is not tiled (these are refused when
-    /// noted, before any copy is made).
+    #[test]
+    fn water_xor_needs_the_exact_height_map_and_aligned_title_address() {
+        let kind = (256, 256, 41);
+        assert!(water_height(kind, WATER_HEIGHT, 0x10000));
+        assert!(!water_height(kind, WATER_HEIGHT, 0x11000));
+        assert!(!water_height((256, 256, 42), WATER_HEIGHT, 0x10000));
+        for desc in [
+            Desc { width: 128, ..WATER_HEIGHT },
+            Desc { depth: 2, ..WATER_HEIGHT },
+            Desc { mips: 2, ..WATER_HEIGHT },
+            Desc { samples: 2, ..WATER_HEIGHT },
+            Desc { swizzle: Swizzle::SW_64KB_Z_X, ..WATER_HEIGHT },
+        ] {
+            assert!(!water_height(kind, desc, 0x10000));
+        }
+    }
+
+    #[test]
+    fn water_xor_matches_both_reference_images_with_padded_rows() {
+        let pitch = 1040;
+        let mut linear = vec![0xee; 255 * pitch + 1024];
+        for (y, row) in linear.chunks_mut(pitch).enumerate() {
+            for (x, word) in row[..1024].as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                *word = ((y * 256 + x) as u32).to_le_bytes();
+            }
+        }
+        let mut tiled = vec![0xcd; 256 * 1024];
+        let short = &linear[..linear.len() - 1];
+        assert_eq!(tile_water(Console::SeriesS, &mut tiled, short, pitch), Err(Error::TooSmall));
+        assert_eq!(tile_water(Console::SeriesX, &mut tiled[1..], &linear, pitch), Err(Error::TooSmall));
+        assert!(tiled.iter().all(|&b| b == 0xcd));
+        // #468: FNV-1a over the independent tiler's output for linear indices.
+        for (console, expected) in [
+            (Console::SeriesS, 0xc0e9_4c4e_1b16_af25),
+            (Console::SeriesX, 0x4952_7ce7_01b6_e325),
+        ] {
+            tile_water(console, &mut tiled, &linear, pitch).unwrap();
+            let digest = tiled.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+                (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+            });
+            assert_eq!(digest, expected, "{console:?}");
+        }
+    }
+
+    /// Other pipe and bank XOR layouts still cannot be tiled.
     #[test]
     fn xor_modes_are_not_tiled() {
         let layout = layout(Swizzle::SW_64KB_R_X);

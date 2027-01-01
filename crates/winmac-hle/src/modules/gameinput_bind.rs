@@ -267,9 +267,9 @@ pub(super) fn key_name(vk: u8) -> Option<&'static str> {
     })
 }
 
-/// The name of the action an uncommented line binds, lower case.
+/// The name of the action an uncommented line binds, lower case. The first line may begin with a byte order mark.
 fn line_action(line: &str) -> Option<String> {
-    let line = line.split(';').next().unwrap_or_default();
+    let line = line.trim_start_matches('\u{feff}').split(';').next().unwrap_or_default();
     let (name, _) = line.split_once('=')?;
     Some(name.trim().to_ascii_lowercase())
 }
@@ -305,8 +305,9 @@ fn same(a: &str, b: &str) -> bool {
 pub(super) fn rewrite(text: &str, action: &str, keys: Option<&str>) -> String {
     let default = actions().find(|(name, _)| *name == action).map(|(_, keys)| keys);
     let keys = keys.filter(|k| default.is_none_or(|d| !same(k, d)));
-    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut lines: Vec<String> = text.split(newline).map(str::to_owned).collect();
+    // Each line keeps its own ending: a file edited on two systems can hold both kinds.
+    let cr = if text.contains("\r\n") { "\r" } else { "" };
+    let mut lines: Vec<String> = text.split('\n').map(str::to_owned).collect();
     let own: Vec<usize> = (0..lines.len()).filter(|&i| line_action(&lines[i]).as_deref() == Some(action)).collect();
     for &i in &own {
         lines[i] = format!("; {}", lines[i]);
@@ -314,31 +315,38 @@ pub(super) fn rewrite(text: &str, action: &str, keys: Option<&str>) -> String {
     if let Some(keys) = keys {
         let line = format!("{action} = {}", keys.trim().to_ascii_uppercase());
         match own.last() {
-            Some(&i) => lines[i] = line,
+            Some(&i) => lines[i] = if lines[i].ends_with('\r') { line + "\r" } else { line },
+            None if lines.last().is_some_and(String::is_empty) => lines.insert(lines.len() - 1, line + cr),
             None => {
-                let at = if lines.last().is_some_and(String::is_empty) { lines.len() - 1 } else { lines.len() };
-                lines.insert(at, line);
+                lines.last_mut().expect("split gives one line at least").push_str(cr);
+                lines.push(line);
             }
         }
     }
-    lines.join(newline)
+    lines.join("\n")
 }
 
 /// Binds `action` to `keys` in the file (`None`: back to the default) and has the input poll reload it.
 pub(super) fn set_keys(action: &str, keys: Option<&str>) -> std::io::Result<()> {
     let path = path().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Bindings::template(),
+    set_keys_in(&path, action, keys)?;
+    REWRITTEN.store(true, std::sync::atomic::Ordering::Release);
+    tracing::info!(action, ?keys, path = %path.display(), "controls: set from the settings menu");
+    Ok(())
+}
+
+/// [`set_keys`] on the file at `path`: written whole beside it and put in its place, so a stop on the way leaves the old one.
+fn set_keys_in(path: &std::path::Path, action: &str, keys: Option<&str>) -> std::io::Result<()> {
+    let previous = match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&path, rewrite(&text, action, keys))?;
-    REWRITTEN.store(true, std::sync::atomic::Ordering::Release);
-    tracing::info!(action, ?keys, path = %path.display(), "controls: set from the settings menu");
-    Ok(())
+    let text = rewrite(&previous.clone().unwrap_or_else(Bindings::template), action, keys);
+    crate::settings::save(path, previous.as_deref(), &text)
 }
 
 /// Resolves the `controls.ini` path, if available.
@@ -448,4 +456,35 @@ fn the_menu_rewrites_one_action_and_keeps_the_rest() {
         let name = key_name(vk).unwrap();
         assert!(codes(name).contains(&vk) || (vk == 0xA0 && codes(name).contains(&0xA1)), "{name}");
     }
+}
+
+#[test]
+fn a_binding_after_a_byte_order_mark_goes_back_to_its_default() {
+    let (action, default) = actions().next().unwrap();
+    let text = rewrite(&format!("\u{feff}{action} = F12\n"), action, None);
+    let (_, keys, own) = key_texts(&text).into_iter().find(|(name, _, _)| *name == action).unwrap();
+    assert!(!own && same(&keys, default), "{text:?}");
+}
+
+#[test]
+fn mixed_line_endings_keep_every_other_binding() {
+    let text = "\u{feff}sprint = F11\njump = X\r\nreload = C\r\n";
+    assert_eq!(rewrite(text, "sprint", Some("F12")), "sprint = F12\njump = X\r\nreload = C\r\n");
+    assert_eq!(rewrite(text, "jump", Some("F12")), "\u{feff}sprint = F11\njump = F12\r\nreload = C\r\n");
+    assert_eq!(rewrite("jump = X\r\nreload = C", "sprint", Some("F12")), "jump = X\r\nreload = C\r\nsprint = F12");
+}
+
+#[test]
+fn a_changed_binding_replaces_the_file_and_never_writes_in_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, old) = (dir.path().join("controls.ini"), dir.path().join("old.ini"));
+    let action = actions().next().unwrap().0;
+    set_keys_in(&path, action, Some("F11")).unwrap();
+    let before = std::fs::read_to_string(&path).unwrap();
+    // A second name of the file: writing in it would show here.
+    std::fs::hard_link(&path, &old).unwrap();
+    set_keys_in(&path, action, Some("F12")).unwrap();
+    assert_eq!(std::fs::read_to_string(&old).unwrap(), before);
+    assert!(key_texts(&std::fs::read_to_string(&path).unwrap()).iter().any(|(name, keys, own)| *name == action && keys == "F12" && *own));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "a work file was left");
 }

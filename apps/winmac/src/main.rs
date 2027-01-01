@@ -3,8 +3,19 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+mod camera_turn;
 mod census;
+// The main characters' network in two GPU jobs (`WINMAC_CHARACTER_GRAPH`).
+#[cfg_attr(not(windows), allow(dead_code))]
+mod character_graph;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod code_sites;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod cull_area;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod far_shadows;
 mod gi_ultra;
+mod title_render;
 #[cfg(windows)]
 mod first_person_fov;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -12,32 +23,47 @@ mod discovery;
 #[cfg(windows)]
 mod hooks;
 mod inspect;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod instance_table;
+mod job_batches;
 mod mods;
 // The title's mip streaming replaced whole (`WINMAC_MIPS_ON_CARD`).
 #[cfg(windows)]
 mod mips;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod mixer_filter;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod path_table;
+mod effects_at_source;
 #[cfg(any(windows, target_os = "macos"))]
 mod prebuild;
 #[cfg(windows)]
 mod rain;
+mod probe_spacing;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod rain_volume;
 mod replay;
 mod run;
 mod shader;
+#[cfg(windows)]
+mod skip_intro;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod slot_lock;
 #[cfg(windows)]
 mod pager;
 #[cfg(windows)]
 mod subrender;
 // Where each patch of the title's code takes its table from: the profile, else built in.
 mod tables;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod title_code;
 #[cfg(any(windows, target_os = "macos"))]
 mod translate;
-mod handle_table;
-mod title_fixes;
 #[cfg(windows)]
 mod weather;
 
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -184,7 +210,49 @@ static ALLOC: winmac_gpu::CountingAlloc = winmac_gpu::CountingAlloc;
 #[global_allocator]
 static ALLOC: winmac_gpu::heapprof::HeapProfile = winmac_gpu::heapprof::HeapProfile;
 
+/// Starts mimalloc. Its own start is a TLS callback placed with MSVC-only
+/// pragmas (`.CRT$XLB`), which clang gnullvm ignores, so it never runs and
+/// mimalloc stays in preloading mode: it makes no arenas and takes every
+/// 64 KiB and 512 KiB page straight from the OS without returning it.
+#[cfg(all(windows, target_env = "gnu", target_abi = "llvm", feature = "mimalloc"))]
+fn start_mimalloc() {
+    unsafe extern "C" {
+        fn _mi_preloading() -> bool;
+        fn _mi_auto_process_init();
+    }
+    // SAFETY: mimalloc's own init, on the main thread before any worker thread
+    // spawns, matching what its process-attach callback would have run.
+    unsafe {
+        if _mi_preloading() {
+            _mi_auto_process_init();
+        }
+    }
+}
+
+/// Reports thread exit to mimalloc on gnullvm, where its MSVC-only TLS
+/// callback never runs. Without this, exited threads keep partly used pages
+/// permanently. `.CRT$XLY` runs after std's `.CRT$XLB` TLS destructors.
+#[cfg(all(windows, target_env = "gnu", target_abi = "llvm", feature = "mimalloc"))]
+#[used]
+#[unsafe(link_section = ".CRT$XLY")]
+static MIMALLOC_THREAD_DONE: unsafe extern "system" fn(*mut std::ffi::c_void, u32, *mut std::ffi::c_void) =
+    mimalloc_thread_done;
+
+#[cfg(all(windows, target_env = "gnu", target_abi = "llvm", feature = "mimalloc"))]
+unsafe extern "system" fn mimalloc_thread_done(_: *mut std::ffi::c_void, reason: u32, _: *mut std::ffi::c_void) {
+    const DLL_THREAD_DETACH: u32 = 3;
+    unsafe extern "C" {
+        fn mi_thread_done();
+    }
+    if reason == DLL_THREAD_DETACH {
+        // SAFETY: mimalloc's thread-exit hook on the exiting thread.
+        unsafe { mi_thread_done() };
+    }
+}
+
 fn main() -> Result<()> {
+    #[cfg(all(windows, target_env = "gnu", target_abi = "llvm", feature = "mimalloc"))]
+    start_mimalloc();
     winmac_core::logging::init("info");
     struct LogShutdown;
     impl Drop for LogShutdown {
@@ -340,7 +408,32 @@ fn show_config() -> Result<()> {
     for t in &cfg.test_titles {
         println!("test_title  : {}", status(&Some(t.clone())));
     }
-    check_policy(&cfg)
+    let policy = check_policy(&cfg);
+    check_game_dir(&cfg)?;
+    policy
+}
+
+fn check_game_dir(cfg: &winmac_core::Config) -> Result<()> {
+    let Some(dir) = &cfg.game_dir else {
+        return Ok(());
+    };
+    let reason = match std::fs::metadata(dir) {
+        Ok(meta) if meta.is_dir() => return Ok(()),
+        Ok(_) => "is not a directory".to_owned(),
+        Err(_) if dir == Path::new(r"D:\winmac-data\game") => {
+            "is the example path from winmac.example.toml".to_owned()
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "does not exist".to_owned(),
+        Err(e) => format!("cannot be accessed ({e})"),
+    };
+    anyhow::bail!(
+        "game_dir '{}' {reason}. Set [paths].game_dir in {} or WINMAC_GAME_DIR to your game folder",
+        dir.display(),
+        cfg.source
+            .as_deref()
+            .unwrap_or(Path::new("winmac.toml"))
+            .display()
+    )
 }
 
 /// Reports each configured path the asset policy refuses, and fails if
@@ -409,5 +502,81 @@ mod tests {
         };
         let err = check_policy(&cfg).unwrap_err();
         assert!(err.to_string().contains("1 configured path"), "{err}");
+    }
+}
+
+#[cfg(all(test, windows, target_env = "gnu", target_abi = "llvm", feature = "mimalloc"))]
+mod mimalloc_start_tests {
+    unsafe extern "C" {
+        fn _mi_preloading() -> bool;
+        fn mi_process_info(
+            elapsed: *mut usize,
+            user: *mut usize,
+            system: *mut usize,
+            rss: *mut usize,
+            peak_rss: *mut usize,
+            commit: *mut usize,
+            peak_commit: *mut usize,
+            faults: *mut usize,
+        );
+    }
+
+    fn committed() -> usize {
+        let mut c = 0;
+        // SAFETY: output pointers stay valid for the call.
+        unsafe {
+            mi_process_info(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut c,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+        }
+        c
+    }
+
+    fn exit_round(keeper: &std::sync::mpsc::Sender<Vec<Vec<u8>>>) {
+        let keeper = keeper.clone();
+        std::thread::spawn(move || {
+            let mut blocks: Vec<Vec<u8>> = (0..3000).map(|i| vec![2u8; 64 + (i % 9) * 900]).collect();
+            blocks.extend((1..=120).map(|i| vec![3u8; i * 40]));
+            keeper.send(blocks).unwrap();
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn mimalloc_starts_and_reclaims_exited_threads() {
+        // Under gnullvm the loader never invokes mimalloc's MSVC-only TLS init.
+        assert!(unsafe { _mi_preloading() }, "loader already started mimalloc");
+        super::start_mimalloc();
+        assert!(!unsafe { _mi_preloading() }, "start_mimalloc did not initialize mimalloc");
+
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<Vec<u8>>>();
+        let (freed_tx, freed_rx) = std::sync::mpsc::channel::<()>();
+        let freer = std::thread::spawn(move || {
+            for blocks in rx {
+                drop(blocks);
+                freed_tx.send(()).unwrap();
+            }
+        });
+        for _ in 0..20 {
+            exit_round(&tx);
+            freed_rx.recv().unwrap();
+        }
+        let before = committed();
+        for _ in 0..1500 {
+            exit_round(&tx);
+            freed_rx.recv().unwrap();
+        }
+        let grew = committed().saturating_sub(before);
+        drop(tx);
+        freer.join().unwrap();
+        assert!(grew < 64 << 20, "rounds of ended threads grew committed memory by {} MiB", grew >> 20);
     }
 }

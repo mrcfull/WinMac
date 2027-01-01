@@ -8,7 +8,9 @@
 //! was up in the last reading handed out shows down in the next one if it went
 //! down at any time since, and one that was down shows up if it was let go at
 //! any time since (pressed again as well: down in the reading after). Triggers
-//! show their highest value since the last reading; sticks the latest value.
+//! show their highest value since the last reading, except that a pulled
+//! trigger released and pulled again shows the release first and the next pull
+//! on the reading after, like buttons; sticks show the latest value.
 //! Readings handed out within `LATCH_HOLD` of each other agree.
 //!
 //! `WINMAC_STICK_DEADZONE=<share>` (for example 0.15): host pad sticks within
@@ -95,6 +97,10 @@ const LATCH_HOLD: u64 = 15_000;
 /// With no reading handed out for this long (µs) the latch lets go, so that a
 /// title that stops asking for a pad never finds a button stuck down.
 const LATCH_MAX: u64 = 2_000_000;
+/// Trigger level at or above which the latch considers a trigger pulled.
+const TRIGGER_PULL: f32 = 0.25;
+/// Trigger level at or below which the latch considers a trigger released.
+const TRIGGER_RELEASE: f32 = 0.10;
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Latch {
@@ -113,6 +119,15 @@ struct Latch {
     /// Trigger peaks since that hand-out, and what readings show.
     peak: [f32; 2],
     triggers: [f32; 2],
+    /// Whether each trigger was pulled when the last reading was handed out.
+    trigger_seen: [bool; 2],
+    /// Since that hand-out: each trigger fell to or below `TRIGGER_RELEASE`,
+    /// and the highest pull seen after that release.
+    trigger_released: [bool; 2],
+    trigger_again: [f32; 2],
+    /// Pulled again after a release the title is about to see: shown on the
+    /// reading after that one.
+    trigger_queued: [f32; 2],
     /// While readings are held as handed out: since when (µs).
     holding: Option<u64>,
     /// The last hand-out or latch reset (µs).
@@ -127,6 +142,14 @@ impl Latch {
         self.queued &= !self.shown;
         self.seen = self.shown;
         (self.down, self.up, self.again) = (0, 0, 0);
+        for i in 0..2 {
+            if self.triggers[i] > 0.0 {
+                self.trigger_queued[i] = 0.0;
+            }
+            self.trigger_seen[i] = self.triggers[i] >= TRIGGER_PULL;
+            self.trigger_released[i] = false;
+            self.trigger_again[i] = 0.0;
+        }
         self.peak = [0.0; 2];
         self.holding = Some(now);
         self.handed = now;
@@ -144,8 +167,16 @@ impl Latch {
         self.again |= self.up & host;
         self.down |= host;
         self.up |= !host;
-        self.peak[0] = self.peak[0].max(pad.left_trigger);
-        self.peak[1] = self.peak[1].max(pad.right_trigger);
+        let raw_triggers = [pad.left_trigger, pad.right_trigger];
+        for (i, &v) in raw_triggers.iter().enumerate() {
+            if self.trigger_released[i] && v >= TRIGGER_PULL {
+                self.trigger_again[i] = self.trigger_again[i].max(v);
+            }
+            self.peak[i] = self.peak[i].max(v);
+            if v <= TRIGGER_RELEASE {
+                self.trigger_released[i] = true;
+            }
+        }
         if self
             .holding
             .is_some_and(|at| now.saturating_sub(at) >= hold)
@@ -156,7 +187,19 @@ impl Latch {
             let seen = self.seen;
             self.queued |= seen & self.up & self.again;
             self.shown = (seen & !self.up) | (!seen & (self.down | self.queued));
-            self.triggers = self.peak;
+            for i in 0..2 {
+                if self.trigger_seen[i] && self.trigger_released[i] {
+                    if self.trigger_again[i] > 0.0 {
+                        self.trigger_queued[i] =
+                            self.trigger_queued[i].max(self.trigger_again[i]);
+                    }
+                    self.triggers[i] = 0.0;
+                } else if !self.trigger_seen[i] {
+                    self.triggers[i] = self.peak[i].max(self.trigger_queued[i]);
+                } else {
+                    self.triggers[i] = self.peak[i];
+                }
+            }
         }
         PadState {
             buttons: self.shown,
@@ -1568,5 +1611,29 @@ mod tests {
         mac.latch(1, pad(A, 0.0), 40);
         assert_eq!(mac.latch(1, None, 50), None);
         assert_eq!(mac.latch(1, pad(0, 0.0), 60).unwrap().buttons, 0);
+    }
+
+    #[test]
+    fn trigger_release_and_repull_between_reads_shows_release_first() {
+        let mut mac = latch_for_tests(0);
+        let trig = |rt: f32| {
+            Some(PadState {
+                right_trigger: rt,
+                ..PadState::default()
+            })
+        };
+        // First pull is seen and handed out.
+        assert_eq!(mac.latch(0, trig(1.0), 10).unwrap().right_trigger, 1.0);
+        mac.handed(0, 15);
+        // Released (<= 0.10) then pulled again before the next read:
+        // the release is shown first instead of latching the peak at 1.0.
+        mac.latch(0, trig(0.05), 20);
+        assert_eq!(mac.latch(0, trig(0.9), 30).unwrap().right_trigger, 0.0);
+        mac.handed(0, 35);
+        // The queued re-pull is delivered on the next reading even if now released.
+        assert_eq!(mac.latch(0, trig(0.0), 40).unwrap().right_trigger, 0.9);
+        mac.handed(0, 45);
+        // Following reading settles back to rest.
+        assert_eq!(mac.latch(0, trig(0.0), 50).unwrap().right_trigger, 0.0);
     }
 }

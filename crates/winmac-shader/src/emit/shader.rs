@@ -19,7 +19,7 @@ pub(crate) struct CleanScope(u32);
 
 impl CleanScope {
     pub(crate) fn new(passes: u32) -> Self {
-        CleanScope(CLEAN.with(|c| c.replace(passes & opt::MODULE)))
+        CleanScope(CLEAN.with(|c| c.replace(passes & (opt::MODULE | opt::LOWERING))))
     }
 }
 
@@ -46,7 +46,7 @@ pub(crate) fn clean_in_tests() -> u32 {
         };
         match n {
             Some(1) => opt::ALL,
-            Some(n) => n & opt::MODULE,
+            Some(n) => n & (opt::MODULE | opt::LOWERING),
             None => 0,
         }
     })
@@ -774,10 +774,11 @@ impl Shader {
         // code; `uses` below then sees
         // what they left. Exact: the module computes the same values and
         // has the same effects for every input. Off by default.
-        let passes = self.clean;
+        let passes = self.clean & opt::MODULE;
+        self.m.lds_shape = self.threads.map(|t| (t, self.lds_dwords));
         self.m.one_wave = self.threads.is_some_and(|t| t.iter().product::<u32>() <= 64);
         #[cfg(test)]
-        let check = (passes != 0 && (opt::check::armed() || clean_in_tests() != 0))
+        let check = (passes != 0 && (opt::check::armed() || clean_in_tests() & opt::MODULE != 0))
             .then(|| opt::check::before(&mut self.m, passes, self.threads));
         if passes != 0 {
             self.m.optimise(passes);

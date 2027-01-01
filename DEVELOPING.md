@@ -25,7 +25,7 @@ Rebuild the Metal bridge after any change to `tools/macos/metal-bridge.sh`, incl
 
 ## Measuring a change
 
-- **Use fixed views** so runs can be compared, and name each scene apart (a standing scene and a drive differ a lot). `WINMAC_KEYS=<seconds>:<key>,...` scripts key presses in the game (times count from when input comes up), for example `60:L:3.6` to swing the camera; a driven run is never compared with a standing one.
+- **Use fixed views** so runs can be compared, and name each scene apart (a standing scene and a drive differ a lot). `WINMAC_KEYS=<seconds>:<key>,...` scripts key presses in the game (times count from when input comes up), for example `60:L:3.6` to swing the camera; a driven run is never compared with a standing one. `WINMAC_KEYS_FILE=<path>` (a Windows path such as `Z:\Users\me\keys.txt`) takes keys in the same format from a file while the game runs: each time the file changes its times count again from that moment, so a script or an agent can write `0:C:4,4:Y` and the game drives and leaves the car without its window in front.
 - **Count frames over a fixed window** with other apps closed. To claim a gain under 15 %, run with and without in turns (A B A B). A switch that changes shader translation rebuilds pipelines each time it flips, so test it in blocks: one warm-up run, then three of each. `WINMAC_AB=<SWITCH>:<seconds>` flips a run-time switch within one run.
 - **Expect a slow state** in some long runs unless the macOS settings in [docs/SLOW-RUNS.md](docs/SLOW-RUNS.md) are set. Take three runs a side and report the spread.
 - **Do not build while the game boots**: background builds slow the start several times over.
@@ -53,6 +53,23 @@ from a mirror only when its tag carries that signature.
 The packaging script uses committed files from HEAD. It builds an ad-hoc signed app, tests the extracted ZIP,
 and writes the archive and SHA-256 checksum to `target/release-assets/`. GitHub Actions repeats the build after
 CI passes and publishes both assets with generated notes. The hosted build requires no game files or Apple credentials.
+
+### The ready-built engine
+
+WinMac.app installs the engine from the release of its own version (`tools/macos/install-engine.sh`). GitHub Actions
+cannot make it: part of WinMac is compiled with a tool of Apple's toolkit, which may not be on a public runner. So
+after the workflow has published the release, pack the engine on a Mac that `setup.sh` has set up at that tag, and add
+its files:
+
+```bash
+tools/macos/package-engine.sh --sources
+gh release upload v0.1.0 target/engine-assets/*
+```
+
+`--sources` adds Wine's source archive, which has to be offered with the binaries. The script leaves out every file of
+Apple's toolkit, strips debug data, and stops when a path of your home folder is left. Until the engine is uploaded, an
+app with a ready-built engine does not offer the release; apps built from source do. Try the package first with
+`tools/macos/install-engine.sh --archive <file>` in an empty copy of the release.
 
 ## Mirror on Radicle
 

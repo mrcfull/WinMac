@@ -44,6 +44,15 @@ struct CommunityTests {
         precondition(onM1.first?.id == "c_m1max32bal")
         precondition(m1.matchScore(chip: "M2", family: 8, ram: 16) < any16.matchScore(chip: "M2", family: 8, ram: 16))
 
+        // Switches that name this Mac's folders and files stay when a config is applied, and are never shared.
+        let local = ["WINMAC_DATA_DIR": "/Volumes/Games/saves", "WINMAC_SAVES_FOLDER": "0", "WINMAC_CONFIG": "mine.toml"]
+        var tied = Settings()
+        tied.extra = local
+        let foreign = m5.switches.merging(["WINMAC_DATA_DIR": "x", "WINMAC_SAVES_FOLDER": "1", "WINMAC_CONFIG": "x.toml"]) { $1 }
+        precondition(ConfigMapping.apply(foreign, to: tied).extra == local, "this Mac's folders must stay")
+        precondition(SavedConfig(name: "Saved", switches: foreign).apply(to: tied).extra == local, "this Mac's folders must stay")
+        precondition(ConfigMapping.switches(from: tied).keys.allSatisfy { local[$0] == nil }, "this Mac's folders must not be shared")
+
         // Applying the maintainer's set: FSR 4 Lite and Balanced are the launcher's defaults, so they stay unset.
         var mine = Settings()
         mine.exe = "/game.exe"
@@ -69,6 +78,20 @@ struct CommunityTests {
         precondition(off.values["WINMAC_PROMPTS"] == nil, "a shared config must not change controls")
         let full = ConfigMapping.apply(["WINMAC_FSR4": "1", "WINMAC_FSR4_MODE": "full"], to: Settings())
         precondition(full.values[upscaler.id] == "fsr4-full")
+
+        // The PS5 Pro look is shared as Series X and its switch, and comes back as one choice, or as Series X on a Mac too small for it.
+        let look = Settings.proLook
+        Settings.proLook = true
+        var pro = Settings()
+        pro.values["WINMAC_CONSOLE"] = "ps5-pro"
+        let sent = ConfigMapping.switches(from: pro)
+        precondition(sent["WINMAC_CONSOLE"] == "series-x" && sent["WINMAC_PRO_LOOK"] == "1")
+        for big in [true, false] {
+            Settings.proLook = big
+            let back = ConfigMapping.apply(sent, to: Settings())
+            precondition(back.values["WINMAC_CONSOLE"] == (big ? "ps5-pro" : "series-x") && back.extra["WINMAC_PRO_LOOK"] == nil)
+        }
+        Settings.proLook = look
 
         // Sharing the current options leaves out the game folder, the controls and what the launcher adds itself.
         var current = applied
@@ -97,6 +120,13 @@ struct CommunityTests {
         let reloaded = SavedConfigs(defaults: defaults)
         precondition(reloaded.items.map(\.name) == ["Imported", "Before B", "Mine"], "\(reloaded.items.map(\.name))")
         precondition(reloaded.items[2].apply(to: mine).values == applied.values)
+        // A config saved while WINMAC_APP was a custom value sets the option, so that its menu can turn it off.
+        var byHand = Settings()
+        byHand.extra = ["WINMAC_APP": "1"]
+        var back = SavedConfig(name: "By hand", from: byHand).apply(to: Settings())
+        precondition(back.extra["WINMAC_APP"] == nil && back.environment["WINMAC_APP"] == "1")
+        back.values["WINMAC_APP"] = "0"
+        precondition(back.environment["WINMAC_APP"] == "0")
         precondition(reloaded.items[0].switches["WINMAC_SET"] == "16gb")
         reloaded.remove(reloaded.items[1].id)
         precondition(SavedConfigs(defaults: defaults).items.count == 2)
@@ -108,6 +138,43 @@ struct CommunityTests {
         precondition(decoded.isNew(now: decoded.created!.addingTimeInterval(86400)))
         precondition(!decoded.isNew(now: decoded.created!.addingTimeInterval(5 * 86400)))
 
+        lists()
         print("Community tests passed")
+    }
+
+    static func lists() {
+        // Titles: the same cases the server is tested with.
+        struct Case: Decodable { let title: String; let switches: [String: String] }
+        let cases = try! JSONDecoder().decode([Case].self, from: Data(contentsOf: URL(fileURLWithPath: "tools/community/test/titles.json")))
+        precondition(cases.count > 5)
+        for c in cases { precondition(ConfigTitle.of(c.switches) == c.title, "\(ConfigTitle.of(c.switches)) != \(c.title)") }
+
+        func config(_ id: String, _ chip: String?, _ ram: Int?, fps: Double? = nil, prefers: Int = 0, day: Int) -> CommunityConfig {
+            CommunityConfig(id: id, name: id, hardware: .init(chip: chip, family: chip.flatMap(MacHardware.family), ramGB: ram), fps: fps,
+                            switches: ["RAYS": "0"], prefers: prefers, createdAt: "2026-12-\(day)T10:00:00.000Z")
+        }
+        let list = [config("air", "M5", 16, fps: 30, prefers: 11, day: 20), config("pro", "M5 Pro", 24, prefers: 3, day: 19),
+                    config("max", "M3 Max", 36, fps: 45, day: 23), config("any", nil, 16, prefers: 25, day: 21),
+                    config("late", "M4", 32, fps: 30, prefers: 1, day: 24)]
+        func order(_ sort: CommunitySort) -> [String] { sort.sorted(list, chip: "M5 Pro", family: 10, ram: 24).map(\.id) }
+        precondition(order(.match).prefix(2) == ["pro", "air"], "\(order(.match))")
+        precondition(order(.new) == ["late", "max", "any", "air", "pro"] && order(.old) == order(.new).reversed())
+        precondition(order(.preferred) == ["any", "air", "pro", "late", "max"])
+        precondition(order(.fps) == ["max", "air", "late", "any", "pro"], "no frame rate comes last: \(order(.fps))")
+
+        func shown(_ filter: ConfigFilter) -> Set<String> { Set(list.filter(filter.holds).map(\.id)) }
+        precondition(shown(ConfigFilter()).count == 5)
+        precondition(shown(ConfigFilter(family: 10)) == ["air", "pro", "any"], "a config for any Mac fits every chip")
+        precondition(shown(ConfigFilter(memory: .small)) == ["air", "any"] && shown(ConfigFilter(memory: .large)) == ["max", "late"])
+        precondition(shown(ConfigFilter(family: 9, memory: .large, onlyWithFPS: true)) == ["max", "late"])
+        for ram in [8, 16, 18, 24, 32, 36, 48, 64, 128, 512] {
+            precondition(ConfigFilter.Memory.allCases.filter { $0 != .any && $0.holds(ram) }.count == 1, "\(ram) GB")
+        }
+
+        // The new fields decode, and a list saved by this Mac reads back.
+        let json = #"{"id":"c_abcdefghij","name":"x","title":"t","hardware":{"chip":"M5","family":10,"ramGB":16,"macos":"27.2","model":"MacBook Air","fanless":true,"gpuCores":10},"fps":31,"fpsSource":"typed","appVersion":"0.1.17","switches":{"RAYS":"0"}}"#
+        let air = try! JSONDecoder().decode(CommunityConfig.self, from: Data(json.utf8))
+        precondition(air.hardware.model == "MacBook Air" && air.hardware.fanless == true && air.hardware.gpuCores == 10)
+        precondition(air.fpsSource == "typed" && air.appVersion == "0.1.17" && air.title == "1080p, Balanced, no rays")
     }
 }

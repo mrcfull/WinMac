@@ -29,9 +29,19 @@ if [ -x "$SHARED/wine-cx/bin/wine" ]; then
     mkdir -p "$(dirname "$WINEPREFIX")"
     export WINE WINEPREFIX
     # A summary or a listing reads the capture without a GPU: no lock.
-    case " $* " in
-        *" --summary "* | *" --listing "*) WINMAC_REPLAY_LOCKED=1 ;;
-    esac
+    # Only --also accepts a separate value starting with a dash.
+    also_value=no
+    for arg do
+        if [ "$also_value" = yes ]; then
+            also_value=no
+            continue
+        fi
+        case "$arg" in
+            --also) also_value=yes ;;
+            --) break ;;
+            --summary | --listing | --listing=*) WINMAC_REPLAY_LOCKED=1; break ;;
+        esac
+    done
     if [ -z "$WINMAC_REPLAY_LOCKED" ] && [ -f "$SHARED/game.lock" ] && command -v zsh > /dev/null; then
         # The lock is the starting shell's (zsh closes it in what it starts)
         # and goes when that shell ends.
@@ -53,9 +63,9 @@ WINE="${WINE:-$HOME/Library/Caches/winmac-macos/target/wine-cx/bin/wine}"
 [ -x "$WINE" ] || { echo "no Wine at $WINE: run tools/macos/build-crossover-wine.sh first" >&2; exit 1; }
 [ $# -ge 1 ] || { echo "usage: tools/macos/replay.sh <capture folder> [replay arguments]" >&2; exit 1; }
 if [ "${WINMAC_DIAGNOSTICS:-0}" = 1 ]; then
-    cargo build --quiet --release -p winmac --features diagnostics --target x86_64-pc-windows-gnullvm
+    env -u SDKROOT -u CPATH cargo build --quiet --release -p winmac --features diagnostics --target x86_64-pc-windows-gnullvm
 else
-    cargo build --quiet --release -p winmac --target x86_64-pc-windows-gnullvm
+    env -u SDKROOT -u CPATH cargo build --quiet --release -p winmac --target x86_64-pc-windows-gnullvm
 fi
 export WINEPREFIX="${WINEPREFIX:-$ROOT/target/wineprefix-replay}"
 export WINEDEBUG="${WINEDEBUG:--all}"

@@ -1,23 +1,37 @@
 #!/bin/sh
 # Scores the 5 s windows of a bench log: min, p5, p10, median, mean and the share of windows at 20, 25 and 30 fps.
-#   tools/macos/score-bench.sh [--buckets] [--detail] <bench log>...
+#   tools/macos/score-bench.sh [--buckets] [--detail] [--require-frames] <bench log>...
 #   BUCKETS=1 (or --buckets) also summarizes ms buckets (frame/gpu/cpu_gap/upload/present/unmap/worst,
 #             plus WINMAC_METAL_STATS Rust phases/percentiles and WINMAC_METAL_CPU_TIMES bridge stats when present).
 #   DETAIL=1  (or --detail)  prints the bucket summary and every 5 s window.
+#   Readable logs without usable windows report no data. --require-frames makes that a failure.
 set -eu
 LC_ALL=C; export LC_ALL
 buckets="${BUCKETS:-}"
 detail="${DETAIL:-}"
+require_frames=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --buckets) buckets=1; shift ;;
     --detail)  detail=1; shift ;;
+    --require-frames) require_frames=1; shift ;;
     --)        shift; break ;;
     *)         break ;;
   esac
 done
+[ "$#" -gt 0 ] || { echo "score-bench: expected at least one log" >&2; exit 2; }
+status=0
 for log in "$@"; do
-  LC_ALL=C awk -v name="$(basename "$log")" -v buckets="$buckets" -v detail="$detail" '
+  if [ ! -f "$log" ] || [ ! -r "$log" ]; then
+    printf 'score-bench: cannot read %s\n' "$log" >&2
+    [ "$status" -ne 0 ] || status=2
+    continue
+  fi
+  # Publish each result only after awk has read and scored the entire log.
+  if result=$(awk -v name="${log##*/}" -v require_frames="$require_frames" -v buckets="$buckets" -v detail="$detail" '
+    function numeric(value) {
+      return value ~ /^[0-9]+(\.[0-9]+)?$/
+    }
     function median(arr, count,    i, j, v, s) {
       if (count <= 0) return 0
       for (i = 1; i <= count; i++) s[i] = arr[i]
@@ -36,6 +50,7 @@ for log in "$@"; do
     }
     {
       gsub(/\033\[[0-9;]*m/, "")
+      sub(/\r$/, "")
     }
     /metal frame summary/ {
       delete kv
@@ -45,7 +60,7 @@ for log in "$@"; do
           kv[p[1]] = p[2]
         }
       }
-      if (!("fps" in kv) || !("frame_ms" in kv) || !("gpu_ms" in kv)) next
+      if (!numeric(kv["fps"]) || !numeric(kv["frame_ms"]) || !numeric(kv["gpu_ms"])) next
       n++
       f[n] = kv["fps"] + 0
       fm[n] = kv["frame_ms"] + 0
@@ -55,6 +70,7 @@ for log in "$@"; do
       up[n] = ("upload_ms" in kv) ? kv["upload_ms"] + 0 : 0
       pr[n] = ("present_ms" in kv) ? kv["present_ms"] + 0 : 0
       uw[n] = ("unmap_wait_ms" in kv) ? kv["unmap_wait_ms"] + 0 : 0
+      uw_total += uw[n]
       uw_waits += ("unmap_waits" in kv) ? kv["unmap_waits"] + 0 : 0
       wm[n] = ("worst_ms" in kv) ? kv["worst_ms"] + 0 : 0
       if (wm[n] > wm_max) wm_max = wm[n]
@@ -146,7 +162,11 @@ for log in "$@"; do
       next
     }
     END {
-      if (!n) { print name ": no data"; exit }
+      if (!n) {
+        if (require_frames) exit 1
+        print name ": no data"
+        exit
+      }
       for (i = 1; i <= n; i++) s[i] = f[i]
       for (i = 2; i <= n; i++) { v = s[i]; j = i - 1; while (j > 0 && s[j] > v) { s[j + 1] = s[j]; j-- } s[j + 1] = v }
       for (i = 1; i <= n; i++) { if (f[i] >= 20) a++; if (f[i] >= 25) b++; if (f[i] >= 30) c++ }
@@ -154,7 +174,8 @@ for log in "$@"; do
       printf "%s: n=%d min=%.1f p5=%.1f p10=%.1f med=%.1f mean=%.1f >=20:%.0f%% >=25:%.0f%% >=30:%.0f%%\n", name, n, s[1], s[int(n * .05) + 1], s[int(n * .1) + 1], med, sum_fps / n, 100 * a / n, 100 * b / n, 100 * c / n
       if (buckets || detail) {
         tb_str = (tb_n > 0) ? sprintf(" texback=%.2f", tb_sum / tb_n) : ""
-        printf "  buckets (ms/frame): frame med/mean=%.1f/%.1f gpu med/mean=%.1f/%.1f cpu_gap med/mean=%.1f/%.1f upload=%.2f present=%.2f unmap_wait=%.2f (%d waits) worst med/max=%.0f/%.0f hitches=%d gpu_errors=%d%s\n", median(fm, n), mean(fm, n), median(g, n), mean(g, n), median(cgap, n), mean(cgap, n), mean(up, n), mean(pr, n), mean(uw, n), uw_waits, median(wm, n), wm_max, hitches_tot, gpu_err_max, tb_str
+        printf "  buckets (ms/frame): frame med/mean=%.1f/%.1f gpu med/mean=%.1f/%.1f cpu_gap med/mean=%.1f/%.1f upload=%.2f present=%.2f worst med/max=%.0f/%.0f hitches=%d gpu_errors=%d%s\n", median(fm, n), mean(fm, n), median(g, n), mean(g, n), median(cgap, n), mean(cgap, n), mean(up, n), mean(pr, n), median(wm, n), wm_max, hitches_tot, gpu_err_max, tb_str
+        printf "  unmap_wait=%.2f ms total (%d waits)\n", uw_total, uw_waits
         if (cn > 0) {
           printf "  rust cpu (ms/frame, WINMAC_METAL_STATS): exec=%.1f sync=%.2f sub=%.2f shadow=%.2f bitmap=%.2f up_full=%.2f up_un=%.2f resolve=%.2f comp=%.2f reap=%.2f sub_wait=%.2f present_wait=%.2f\n", c_exec / cn, c_sync / cn, c_sub / cn, c_shadow / cn, c_bm / cn, c_upf / cn, c_upu / cn, c_res / cn, c_comp / cn, c_reap / cn, c_subw / cn, c_prw / cn
           printf "  frame times (WINMAC_METAL_STATS): p50 med=%.1f p95 med=%.1f p99 med=%.1f max=%.1f over_100ms=%d\n", median(p50_a, cn), median(p95_a, cn), median(p99_a, cn), ft_max, over100_tot
@@ -169,5 +190,12 @@ for log in "$@"; do
           printf "  %d s  %.2f fps  frame %.1f ms  gpu %.1f ms  cpu~ %.1f ms  upload %.1f ms  present %.2f ms  unmap %.0f ms  worst %.0f ms%s\n", i * 5, f[i], fm[i], g[i], cgap[i], up[i], pr[i], uw[i], wm[i], extra
         }
       }
-    }' "$log"
+    }' < "$log"); then
+    printf '%s\n' "$result"
+  else
+    code=$?
+    printf 'score-bench: failed to score %s (exit %s)\n' "$log" "$code" >&2
+    [ "$status" -ne 0 ] || status=$code
+  fi
 done
+exit "$status"

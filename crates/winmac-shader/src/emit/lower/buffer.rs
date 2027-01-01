@@ -18,6 +18,18 @@ fn norm_scale(w: u32) -> (u32, u32) {
 }
 
 impl Lower<'_> {
+    /// [`Self::integer_view`] for a typed access that may have to choose between a float and an integer view of the
+    /// buffer: `None` where the float one does for every format (`opt::TYPED_ONE`). Which registers a read fills with
+    /// what, and what a write makes of them, then follows from the format alone. Apple family 9: every format read
+    /// and written both ways on an M3 Max, bit for bit; a float format written through an integer view rounds
+    /// otherwise, so the float view is the one to use.
+    fn typed_kind(&mut self, h: V) -> Option<(V, V)> {
+        if self.s.clean & crate::emit::bitcode::opt::TYPED_ONE != 0 {
+            return None;
+        }
+        self.integer_view(h)
+    }
+
     fn split_norm(&mut self, x: V, w: u32) -> V {
         let (hi, lo) = norm_scale(w);
         let f = self.s.m.cast(self.cur, Cast::SiToFp, x, self.s.t.f32);
@@ -599,7 +611,7 @@ impl Lower<'_> {
                 } else {
                     (element, self.s.m.i32(0))
                 };
-                let integer = self.integer_view(h).map(|(integer, _)| integer);
+                let integer = self.typed_kind(h).map(|(integer, _)| integer);
                 let integer_h = if integer.is_some() {
                     Some(self.handle(site, src, false, (10 | u, TYPED_I32_PROPS))?)
                 } else {
@@ -645,7 +657,7 @@ impl Lower<'_> {
                     self.s.m.terminate(float_block, Term::Br(join));
                     self.cur = join;
                 } else {
-                    let mut args = vec![h, element, iu];
+                    let mut args = vec![h, at_element, iu];
                     args.extend(vals.iter().map(|&x| self.as_float(x)));
                     args.push(self.s.m.i8(0xF));
                     self.s.op(
@@ -788,7 +800,7 @@ impl Lower<'_> {
             let h = self.handle(site, src, false, (10 | u, TYPED_F32_PROPS))?;
             let index = index.unwrap_or(self.s.m.i32(0));
             let index = self.gapped(h, index);
-            let xs = if let Some((integer, _)) = self.integer_view(h) {
+            let xs = if let Some((integer, _)) = self.typed_kind(h) {
                 let integer_h = self.handle(site, src, false, (10 | u, TYPED_I32_PROPS))?;
                 self.typed_buffer_load(h, integer_h, index, integer, count)
             } else {

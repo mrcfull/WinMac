@@ -20,8 +20,8 @@ grep -q 'fg_moved_split_pipeline' "$ROOT/tools/metal/bridge/mtl4-fx.h"
 # With the MetalFX present filter the frames around a made one are read between their pixels, as with the linear one.
 grep -q 'uint32_t linear = filter != 0;' "$ROOT/tools/macos/metal-bridge.sh"
 grep -q 'uint32_t linear = filter != 0;' "$ROOT/tools/metal/bridge/mtl4-fx.h"
-! grep -q 'fg_guard_pipeline && !reset_fg && !split' "$ROOT/tools/macos/metal-bridge.sh"
-! grep -q 'fg_guard_pipeline && !disp_reset_fg && !split' "$ROOT/tools/metal/bridge/mtl4-fx.h"
+! grep -q 'fg_guard_pipeline && !reset_fg && !split' "$ROOT/tools/macos/metal-bridge.sh" || exit 1
+! grep -q 'fg_guard_pipeline && !disp_reset_fg && !split' "$ROOT/tools/metal/bridge/mtl4-fx.h" || exit 1
 
 # 2. Extract PRESENT_SOURCE from tools/metal/bridge/layer-hud.h and run GPU tests.
 awk '/^static NSString \*const PRESENT_SOURCE = @/{on=1} on{print; if (/";$/) exit}' "$ROOT/tools/metal/bridge/layer-hud.h" > "$TMP/present_src.h"

@@ -1,6 +1,6 @@
 //! Mesh shader output signatures, counts and lane indices.
 
-use super::{Attr, Bin, HashMap, Lower, SigElement, V, Why, pred};
+use super::{Attr, Bin, Export, HashMap, Lower, SigElement, V, Why, pred};
 use crate::emit::mesh_size;
 use crate::emit::shader::{Mesh, Shader};
 
@@ -763,7 +763,56 @@ fn set_mesh_counts(s: &mut Shader, mesh: Mesh, threads: u32) -> V {
     p
 }
 
+/// The outputs a mesh program's console block exported and that are still to
+/// be written: the lanes that export (`None`: all), and per output (per
+/// primitive or not, the element, the channel) the store's type and value.
+#[derive(Default)]
+pub(super) struct Gathered {
+    guard: Option<V>,
+    stores: std::collections::BTreeMap<(bool, usize, u8), (&'static str, V)>,
+}
+
 impl Lower<'_> {
+    /// Mesh: notes what an export gives, (element, channel, type, value)
+    /// each, for [`Lower::store_gathered`]. A channel given twice keeps the
+    /// later value.
+    pub(super) fn gather(&mut self, primitive: bool, guard: Option<V>, ready: Vec<(usize, u8, &'static str, V)>) {
+        if self.gathered.guard != guard {
+            self.store_gathered();
+            self.gathered.guard = guard;
+        }
+        for (id, col, suffix, x) in ready {
+            self.gathered.stores.insert((primitive, id, col), (suffix, x));
+        }
+    }
+
+    /// Mesh: writes the gathered outputs, a lane its own vertex or primitive
+    /// where the group has it, all behind one test. One element's channels
+    /// can come from several exports (16-bit rows are packed over the
+    /// console's parameters, [`super::packed_half`], and a linked pair's row
+    /// is one element, [`merge_rows`]). Metal's DXIL converter looks for the
+    /// channels of an element in the block of the first and crashes on one
+    /// that is not there.
+    pub(super) fn store_gathered(&mut self) {
+        let Gathered { guard, stores } = std::mem::take(&mut self.gathered);
+        for (primitive, name, opcode) in [(false, "storeVertexOutput", 171), (true, "storePrimitiveOutput", 172)] {
+            if !stores.keys().any(|k| k.0 == primitive) {
+                continue;
+            }
+            let thread = self.mesh_thread();
+            let inside = self.mesh_counts.map(|(v, p)| {
+                let inside = self.s.m.cmp(self.cur, pred::IULT, thread, if primitive { p } else { v });
+                guard.map_or(inside, |g| self.s.m.bin(self.cur, Bin::And, g, inside))
+            });
+            let at = self.begin_guarded(inside.or(guard));
+            for (&(_, id, col), &(suffix, x)) in stores.iter().filter(|(k, _)| k.0 == primitive) {
+                let args = [self.s.m.i32(id as u32), self.s.m.i32(0), self.s.m.i8(col), x, thread];
+                self.s.op(self.cur, &format!("{name}{suffix}"), Attr::NoUnwind, self.s.t.void, opcode, &args);
+            }
+            self.end_guarded(at, &[]);
+        }
+    }
+
     /// Pixel: the discard that stands in for the clipper where the pair's
     /// clip distances are an ordinary element ([`soften_clip`]): first
     /// thing, a pixel with a negative distance is discarded.
@@ -814,11 +863,69 @@ impl Lower<'_> {
         if threads > 128 || mesh.max_vertices > 256 || mesh.max_primitives > 256 {
             return Err("a mesh shader beyond the host's limits");
         }
-        let void = self.s.t.void;
-        let e = self.s.entry;
+        if self.mesh_plan.is_some() {
+            // Dynamic output counts (`WINMAC_MESH_EXACT`): defer
+            // `setMeshOutputCounts` and primitive pre-cull to the exit of the
+            // proven dominating block `plan.block`.
+            return Ok(());
+        }
         let p = set_mesh_counts(&mut self.s, mesh, threads);
+        self.mesh_pre_cull(mesh, p, threads > mesh.max_primitives);
+        Ok(())
+    }
+
+    /// Mesh: `exp prim` as the lane's primitive. Each corner takes ten
+    /// bits: a 9-bit vertex index and, above it, its edge flag (bits 9, 19
+    /// and 29), which only the console's edge-flag rasterisation reads and
+    /// which is no part of the index. Bit 31 culls it (all indices 0: no
+    /// area).
+    pub(super) fn emit_indices(&mut self, e: &Export, guard: Option<V>) -> Result<(), Why> {
+        let v = e.values[0].ok_or("a primitive export without its indices")?;
+        let x = self.i32_of(v)?;
+        let guard = if let Some((_, p_cnt)) = self.mesh_counts {
+            let flat = self.mesh_thread();
+            let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, p_cnt);
+            Some(match guard {
+                Some(g) => self.s.m.bin(self.cur, Bin::And, g, in_bounds),
+                None => in_bounds,
+            })
+        } else {
+            guard
+        };
+        let at = self.begin_guarded(guard);
+        let c = self.cur;
+        let z = self.s.m.i32(0);
+        let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
+        let mut raw_idx = [z; 3];
+        for (k, slot) in raw_idx.iter_mut().enumerate() {
+            let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(0x1FF));
+            let i = self.s.m.bin(c, Bin::LShr, x, shift);
+            *slot = self.s.m.bin(c, Bin::And, i, mask);
+        }
+        if let Some((v_cnt, _)) = self.mesh_counts {
+            for &idx in &raw_idx {
+                let past = self.s.m.cmp(c, pred::IUGE, idx, v_cnt);
+                culled = self.s.m.bin(c, Bin::Or, culled, past);
+            }
+        }
+        let mut args = vec![self.mesh_thread()];
+        for idx in raw_idx {
+            args.push(self.s.m.select(c, culled, z, idx));
+        }
+        let void = self.s.t.void;
+        self.s
+            .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
+        self.end_guarded(at, &[]);
+        Ok(())
+    }
+
+    /// Pre-culls each thread's primitive (`emitIndices(flat, 0, 0, 0)`) so
+    /// lanes that never export a primitive leave zero-area triangles.
+    pub(super) fn mesh_pre_cull(&mut self, _mesh: Mesh, p: V, check_bounds: bool) {
+        let void = self.s.t.void;
         let flat = self.mesh_thread();
-        let guard = (threads > mesh.max_primitives).then(|| self.s.m.cmp(e, pred::IULT, flat, p));
+        let c = self.cur;
+        let guard = check_bounds.then(|| self.s.m.cmp(c, pred::IULT, flat, p));
         let at = self.begin_guarded(guard);
         let z = self.s.m.i32(0);
         self.s.op(
@@ -830,6 +937,38 @@ impl Lower<'_> {
             &[flat, z, z, z],
         );
         self.end_guarded(at, &[]);
+    }
+
+    /// Emits `setMeshOutputCounts` with runtime counts at the exit of
+    /// `self.mesh_plan`'s dominating block, clamped to the declared maxima.
+    pub(super) fn mesh_counts_at(&mut self) -> Result<(), Why> {
+        let Some(plan) = self.mesh_plan else {
+            return Ok(());
+        };
+        let mesh = self.s.mesh.ok_or("mesh counts outside a mesh program")?;
+        let threads = self.s.threads.expect("mesh")[0];
+        let max_p = mesh.max_primitives.min(threads);
+        let counts = match (self.i32_of(plan.vertices), self.i32_of(plan.primitives)) {
+            (Ok(v), Ok(p)) => Some((v, p)),
+            _ => None,
+        };
+        let c = self.cur;
+        let void = self.s.t.void;
+        let Some((vr, pr)) = counts else {
+            self.mesh_plan = None;
+            let (v, p) = (self.s.m.i32(mesh.max_vertices), self.s.m.i32(max_p));
+            self.s.op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+            self.mesh_pre_cull(mesh, p, threads > max_p);
+            return Ok(());
+        };
+        let (mv, mp) = (self.s.m.i32(mesh.max_vertices), self.s.m.i32(max_p));
+        let v_in = self.s.m.cmp(c, pred::IULT, vr, mv);
+        let v = self.s.m.select(c, v_in, vr, mv);
+        let p_in = self.s.m.cmp(c, pred::IULT, pr, mp);
+        let p = self.s.m.select(c, p_in, pr, mp);
+        self.mesh_counts = Some((v, p));
+        self.s.op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        self.mesh_pre_cull(mesh, p, true);
         Ok(())
     }
 

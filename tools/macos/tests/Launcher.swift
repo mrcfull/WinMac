@@ -1,3 +1,4 @@
+// WinMac by sahib453 and the WinMac contributors, https://github.com/sahib453/WinMac. GPL-3.0-or-later, credit required: see NOTICE.
 // swiftc tools/macos/{launcher/Launch,tests/Launcher}.swift -o target/test-launcher && target/test-launcher
 import Foundation
 
@@ -297,7 +298,7 @@ struct LauncherTests {
         let profile = try LaunchProfile(path: scoped.path)
         precondition(profile.isolated && stock.key != profile.key)
         // The Controls dialog must leave layout selection and Wine routing alone.
-        for layout in [nil, "pc", "xbox", "legacy"] as [String?] {
+        for layout in [nil, "pc", "playstation", "xbox", "legacy"] as [String?] {
             var controls = base
             controls.values["WINMAC_KEYMAP"] = layout
             controls.values["WINMAC_PAD_RUMBLE"] = "1"
@@ -404,6 +405,13 @@ struct LauncherTests {
         settings.extra[aspect] = "1"
         settings.migrateAspectRatio()
         precondition(settings.extra[aspect] == nil && settings.environment[aspect] == nil)
+        // A WINMAC_APP added by hand before it was an option becomes the option, so that Off in its menu turns it off.
+        var byHand = Settings()
+        byHand.extra = ["WINMAC_APP": "1"]
+        var app = try LaunchProfile().restore(try JSONEncoder().encode(byHand))
+        precondition(app.extra["WINMAC_APP"] == nil && app.environment["WINMAC_APP"] == "1")
+        app.values["WINMAC_APP"] = "0"
+        precondition(app.environment["WINMAC_APP"] == "0")
         precondition(settings.problem(root: repo) == nil)
         var candidate = settings
         let link = temp.appendingPathComponent("Player's Game Link.EXE")
@@ -480,6 +488,15 @@ struct LauncherTests {
         controls.values["WINMAC_KEYMAP"] = "pc"
         precondition(controls.environment["WINMAC_PROMPTS"] == "playstation")
         precondition(controls.environment["WINMAC_ONE_PAD"] == "1")
+        // PlayStation layout: PC keys for the runtime, prompts fixed to PlayStation over any saved choice.
+        controls.values["WINMAC_PROMPTS"] = "keyboard"
+        controls.values["WINMAC_KEYMAP"] = "playstation"
+        let ps = controls.process(root: repo).environment!
+        precondition(ps["WINMAC_KEYMAP"] == "pc" && ps["WINMAC_PROMPTS"] == "playstation")
+        precondition(ps["WINMAC_ONE_PAD"] == "1")
+        precondition(!controls.active.contains { $0.id == "WINMAC_PROMPTS" })
+        precondition(controls.padDisabledReason("WINMAC_PROMPTS", parent: [:])?.contains("PlayStation layout") == true)
+        precondition(controls.padDefault(PadOptions.byKey["WINMAC_PROMPTS"]!, parent: [:]) == "Default · PlayStation")
         let setup = repo.appendingPathComponent("setup.sh")
         try """
         [[ -f ./tools/macos/winmac.sh ]] || exit 1
@@ -586,12 +603,33 @@ struct LauncherTests {
             let mode = try run(launch)
             precondition(mode == expected + "\n")
         }
-        // A label keeps the colons after the first one (the 16:10 choice once showed as "10, fills a MacBook screen)").
+        // A label keeps the colons after the first one (the 16:10 choice once showed as "10)").
         let wide = quick.first { $0.id == "WINMAC_OUTPUT" }!.choices.first { $0.0 == "1728x1080" }!
-        precondition(wide.1 == "1728 × 1080 (16:10, fills a MacBook screen)")
+        precondition(wide.1 == "1728 × 1080 (16:10)")
         // Both 16:10 sizes run on Series S too; the 16:9 sizes above 1920 × 1080 are Series X sizes.
         var sx = Settings(); precondition(sx.supportsOutput("2304x1440") && sx.supportsOutput("1728x1080") && !sx.supportsOutput("2560x1440"))
         sx.values["WINMAC_CONSOLE"] = "series-x"; precondition(sx.supportsOutput("2304x1440") && sx.supportsOutput("2560x1440"))
+        // The PS5 Pro look is Series X and its switch, offered from 24 GB of memory up. Leaving it puts everything back.
+        let look = Settings.proLook
+        for offered in [true, false] {
+            Settings.proLook = offered
+            var pro = Settings()
+            pro.values["WINMAC_OUTPUT"] = "2560x1440"
+            let before = pro.environment
+            pro.values["WINMAC_CONSOLE"] = "ps5-pro"
+            precondition(pro.supportsOutput("2560x1440"))
+            precondition(pro.consoleChoices.contains { $0.0 == "ps5-pro" } == offered && pro.consoleChoices.contains { $0.0 == "series-x" })
+            precondition(pro.consoleHint.contains("not faster") == offered)
+            precondition(pro.environment["WINMAC_CONSOLE"] == "series-x" && pro.environment["WINMAC_PRO_LOOK"] == (offered ? "1" : nil))
+            pro.extra = ["WINMAC_PRO_LOOK": "0", "WINMAC_TITLE_SET": "water_quality=1"]
+            precondition(pro.environment["WINMAC_PRO_LOOK"] == "0" && pro.environment["WINMAC_TITLE_SET"] == "water_quality=1", "the player's own switches win")
+            pro.extra = [:]
+            pro.values["WINMAC_CONSOLE"] = "series-x"
+            precondition(pro.environment["WINMAC_CONSOLE"] == "series-x" && pro.environment["WINMAC_PRO_LOOK"] == nil)
+            pro.values["WINMAC_CONSOLE"] = nil
+            precondition(pro.environment == before)
+        }
+        Settings.proLook = look
         let percentages = renderQuality.choices.map(\.0).filter { $0.hasSuffix("%") }
         precondition(percentages == (44...66).reversed().filter { $0 != 58 }.map { "\($0)%" })
         for override in ["quality", "44%", "50%", "57%", "60%", "66%"] {
@@ -659,7 +697,7 @@ struct LauncherTests {
         settings.values[upscaler.id] = "temporal"
         precondition(settings.fsrMode == nil && settings.environment["WINMAC_FSR4"] == nil)
         Settings.fsrNative = true
-        // The System page's optional FSR 4 step: installed means the bridge and the runtime folder, and the
+        // The Setup page's optional FSR 4 step: installed means the bridge and the runtime folder, and the
         // install runs the checkout's own script from its folder (a path with a space and a quote here).
         let runtime = temp.appendingPathComponent("fsr runtime")
         precondition(!Settings.fsrInstalled(root: repo, runtime: runtime))
@@ -740,9 +778,11 @@ struct LauncherTests {
         precondition(settings.runtimeLabel("arm64-crossarch", "Native ARM64 (CrossArch)", arm64Installed: true, crossArch: false).hasSuffix("(not installed)"))
         precondition(settings.runtimeLabel("arm64-crossarch", "Native ARM64 (CrossArch)", arm64Installed: true, crossArch: true) == "Native ARM64 (CrossArch)")
         precondition(settings.runtimeLabel("arm64-fex", "Native ARM64 (FEX)", arm64Installed: true, crossArch: false) == "Native ARM64 (FEX)")
-        precondition(settings.runtimeHint(arm64Installed: false, crossArch: false).contains("System → Native ARM64 Wine"))
+        precondition(settings.runtimeHint(arm64Installed: false, crossArch: false).contains("Setup → Native ARM64 Wine"))
         precondition(settings.runtimeHint(arm64Installed: true, crossArch: false).contains("FEX-darwin"))
         precondition(settings.runtimeHint(arm64Installed: true, crossArch: true).contains("CrossArchitecture.framework"))
+        precondition(settings.runtimeHint(arm64Installed: true, crossArch: true, outdated: true).contains("out of date"))
+        precondition(!settings.runtimeHint(arm64Installed: false, crossArch: false, outdated: true).contains("out of date"))
 
         // Detection of installed ARM64 Wine, CrossArchitecture.framework, stale bridge, and setup process env.
         let arm64Cache = temp.appendingPathComponent("arm64-cache")
@@ -771,6 +811,13 @@ struct LauncherTests {
             try Data().write(to: f)
         }
         precondition(Settings.arm64CrossArchInstalled(root: repo, cache: arm64Cache))
+        // A Wine from before the sound fix is told by its driver; with no driver to look at, nothing is said.
+        let soundDriver = arm64Wine.appendingPathComponent("lib/wine/aarch64-unix/winecoreaudio.so")
+        precondition(!Settings.arm64WineOutdated(root: repo, cache: arm64Cache))
+        try Data("\0WINMAC_AUDIO_CUSHION_MS\0".utf8).write(to: soundDriver)
+        precondition(Settings.arm64WineOutdated(root: repo, cache: arm64Cache))
+        try Data("\0WINMAC_AUDIO_CUSHION_MS\0WINMAC_AUDIO_LEVEL\0".utf8).write(to: soundDriver)
+        precondition(!Settings.arm64WineOutdated(root: repo, cache: arm64Cache))
         let bridgeSource = scripts.appendingPathComponent("metal-bridge.sh")
         try Data().write(to: bridgeSource)
         try fm.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: bridgeSource.path)

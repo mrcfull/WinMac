@@ -26,6 +26,16 @@ impl CacheKey {
     }
 }
 
+thread_local! {
+    static LAST: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The entry this thread's last [`Cache::get_or_convert`] gave, once: for a caller further up that wants to know where
+/// the result is on disk. It says nothing about what the entry holds.
+pub fn take_last_entry() -> Option<PathBuf> {
+    LAST.take()
+}
+
 /// Content-addressed store under the user's cache directory.
 #[derive(Debug, Clone)]
 pub struct Cache {
@@ -54,8 +64,20 @@ impl Cache {
     pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
         let key = CacheKey::new(converter, input);
         let path = self.path_for(&key);
-        if published(&path) {
+        let hit = published(&path).unwrap_or_else(|error| {
+            // A permissions problem can affect every shader in a pack.
+            static WARN: std::sync::Once = std::sync::Once::new();
+            WARN.call_once(|| {
+                tracing::warn!(
+                    converter = converter.id(), path = %path.display(), %error,
+                    "cache lookup failed, treating as a miss (first error only)"
+                );
+            });
+            false
+        });
+        if hit {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache hit");
+            LAST.set(Some(path.clone()));
             return Ok(path);
         }
         let output = converter
@@ -73,10 +95,11 @@ impl Cache {
         }
         if let Err(err) = std::fs::rename(&tmp, &path) {
             let _ = std::fs::remove_file(&tmp);
-            if !published(&path) {
+            if !published(&path).unwrap_or(false) {
                 return Err(err.into());
             }
         }
+        LAST.set(Some(path.clone()));
         Ok(path)
     }
 }
@@ -84,11 +107,15 @@ impl Cache {
 /// Whether `path` holds an entry. On Windows the file is opened instead of
 /// asked for its metadata (`Path::is_file`), whose volume serial number Wine
 /// gets from its mount manager. A folder does not open as a file there.
-fn published(path: &Path) -> bool {
-    if cfg!(windows) {
-        File::open(path).is_ok()
+fn published(path: &Path) -> io::Result<bool> {
+    let result = if cfg!(windows) {
+        File::open(path).map(|_| true)
     } else {
-        path.is_file()
+        path.metadata().map(|m| m.is_file())
+    };
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        other => other,
     }
 }
 
@@ -427,9 +454,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("file");
         std::fs::write(&file, b"x").unwrap();
-        assert!(published(&file));
-        assert!(!published(&dir.path().join("missing")));
-        assert!(!published(dir.path()));
+        assert!(published(&file).unwrap());
+        assert!(!published(&dir.path().join("missing")).unwrap());
+        // On Windows opening a directory as a file can return AccessDenied.
+        assert!(!published(dir.path()).unwrap_or(false));
+    }
+
+    #[test]
+    fn failed_lookup_is_distinct_from_a_missing_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let invalid = dir.path().join("bad\0name");
+        assert_eq!(
+            published(&invalid).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 
     #[test]

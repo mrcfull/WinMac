@@ -21,6 +21,8 @@ pub struct Defaults {
     pub halves_whole_wave_lds: Option<String>,
     pub no_depth_write: Option<String>,
     pub texture_back: Option<String>,
+    /// `WINMAC_METAL_BOUNDS_FOR`: the programs that keep the converter's bounds checks.
+    pub bounds_for: Option<String>,
     /// The exposure program's hash (16 digits, as `shader translated` lines
     /// print it) and the byte of its constant buffer b6 that holds the
     /// title's step.
@@ -37,7 +39,13 @@ pub fn built_in() -> Defaults {
                 .into(),
         ),
         no_depth_write: None,
-        texture_back: Some("256x256f41,256x256f16,64x64f16,128x128f36".into()),
+        // The water's nine kinds (`crate::texback`), and the phone camera's photo: the title draws it into a
+        // 960x536 R8G8B8A8_UNORM texture of a linear layout and encodes the gallery's JPEG from that memory on the
+        // CPU, which read zeros (black photos) while the texels stayed in the host texture.
+        texture_back: Some("256x256f41,256x256f16,64x64f16,128x128f36,256x256f61,64x64f50,2048x128f62,4096x64f62,4096x64f57,960x536f28".into()),
+        // The particle effects' programs: without their bounds checks one mission ended the title each time
+        // (`crate::pipeline::metal::PARTICLES_PAST_THE_END`).
+        bounds_for: Some("particles".into()),
         // The exposure program; its step is dword 233 of b6.
         exposure: Some(("00fae01469d3945d".into(), 0x3a4)),
     }
@@ -69,6 +77,7 @@ fn default_of(d: &Defaults, name: &str) -> Option<String> {
         "WINMAC_HALVES_WHOLE_WAVE_LDS" => d.halves_whole_wave_lds.clone(),
         "WINMAC_NO_DEPTH_WRITE" => d.no_depth_write.clone(),
         "WINMAC_TEXTURE_BACK" => d.texture_back.clone(),
+        "WINMAC_METAL_BOUNDS_FOR" => d.bounds_for.clone(),
         _ => None,
     }
 }
@@ -98,6 +107,9 @@ mod tests {
         assert!(hashes(&d.uav_size_level0) && hashes(&d.halves_whole_wave_lds));
         assert_eq!(d.no_depth_write, None);
         assert_eq!(d.halves_whole_wave_lds.unwrap().split(',').count(), 7);
-        assert!(crate::texback::parse(d.texture_back.as_deref()).is_ok());
+        let back = crate::texback::parse(d.texture_back.as_deref()).unwrap();
+        // What `1` stands for (the water's kinds), and the phone camera's photo.
+        assert!(crate::texback::parse(Some("1")).unwrap().iter().all(|kind| back.contains(kind)));
+        assert!(back.contains(&(960, 536, 28)));
     }
 }

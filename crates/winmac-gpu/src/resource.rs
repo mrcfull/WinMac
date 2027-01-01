@@ -246,7 +246,8 @@ fn footprint(desc: &ResourceDesc) -> Option<AllocationInfo> {
 /// (`crate::twin`) arrives as the very float a draw rasterises; copied into
 /// 24-bit depth it never tested EQUAL against a draw on the RX 6700 XT.
 /// shortcut: a depth bias on such a target counts in float steps, not
-/// 1/65535; scale it if a title's 16-bit depth biased draws show acne.
+/// 1/65536, unless `WINMAC_DEPTH16_BIAS` scales it (`crate::pipeline`'s
+/// `depth16_bias`): elsewhere headlights' shadows showed stripes without.
 pub(crate) fn pc_format(format: u32) -> u32 {
     match format {
         118 => 20,
@@ -1804,7 +1805,19 @@ pub(crate) fn title_texture(this: This) -> Option<(texture::Layout, usize, usize
     let [plane] = &t.planes[..] else {
         return None;
     };
+    let mut layout = plane.layout.clone();
     let size = usize::try_from(t.size).ok()?;
+    // The ocean's height map (R32_FLOAT, 256x256, SW_64KB_R_X) at a 64 KiB
+    // boundary is addressed with the console's pipes and packers.
+    // So is the river and pool water's R8_UNORM target.
+    const R32_FLOAT: u32 = 41;
+    const R8_UNORM: u32 = 61;
+    if crate::texback::water_xor() && matches!(r.desc.format, R32_FLOAT | R8_UNORM) && (r.data() as usize).is_multiple_of(65536) {
+        layout.configure_render_xor(match crate::console::current() {
+            crate::console::Console::SeriesS => texture::RenderPipeConfig::Pipes8Packers4,
+            crate::console::Console::SeriesX => texture::RenderPipeConfig::Pipes32Packers8,
+        });
+    }
     let room = match r.backing {
         Backing::Committed(ref memory) => Some(memory.layout.size()),
         // SAFETY: a placed resource holds its heap.
@@ -1818,7 +1831,7 @@ pub(crate) fn title_texture(this: This) -> Option<(texture::Layout, usize, usize
     if plane.layout.size > t.size || room.is_some_and(|room| size > room) {
         return None;
     }
-    Some((plane.layout.clone(), r.data() as usize, size))
+    Some((layout, r.data() as usize, size))
 }
 
 /// mac (`WINMAC_DEPTH_TOUCH_LOG`, `crate::depth_touch`): dimension, width,
@@ -2740,6 +2753,7 @@ impl Drop for Resource {
             life::note(h.texture.as_raw() as usize, life::RELEASED, 0, life::holders(&h.texture));
         }
         crate::bindless::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        crate::hair_rows::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension != BUFFER {
             LIVE_TEXTURES
                 .lock()
@@ -3291,14 +3305,13 @@ static RESOURCE_FUNCTIONS: Table<32> = {
 /// `format`, console layout `layout` (1 linear), one mip.
 #[cfg(all(test, windows))]
 pub(crate) fn test_texture(width: u64, height: u32, format: u32, layout: u32) -> This {
-    let heap = HeapProperties {
-        kind: 1,
-        cpu_pages: 0,
-        pool: 0,
-        creation_nodes: 0,
-        visible_nodes: 0,
-    };
-    let desc = ResourceDesc {
+    test_texture_with(width, height, format, layout, 0)
+}
+
+/// What [`test_texture_with`] makes a texture of.
+#[cfg(test)]
+pub(crate) fn test_texture_desc(width: u64, height: u32, format: u32, layout: u32, flags: u32) -> ResourceDesc {
+    ResourceDesc {
         dimension: 3,
         alignment: 0,
         width,
@@ -3309,8 +3322,21 @@ pub(crate) fn test_texture(width: u64, height: u32, format: u32, layout: u32) ->
         sample_count: 1,
         sample_quality: 0,
         layout,
-        flags: 0,
+        flags,
+    }
+}
+
+/// [`test_texture`] with `D3D12_RESOURCE_FLAGS`-like `flags` ([`ResourceDesc::flags`]).
+#[cfg(test)]
+pub(crate) fn test_texture_with(width: u64, height: u32, format: u32, layout: u32, flags: u32) -> This {
+    let heap = HeapProperties {
+        kind: 1,
+        cpu_pages: 0,
+        pool: 0,
+        creation_nodes: 0,
+        visible_nodes: 0,
     };
+    let desc = test_texture_desc(width, height, format, layout, flags);
     let mut out = std::ptr::null();
     let hr = create_committed(
         std::ptr::null(),
@@ -3324,6 +3350,12 @@ pub(crate) fn test_texture(width: u64, height: u32, format: u32, layout: u32) ->
     );
     assert_eq!(hr, S_OK);
     out
+}
+
+/// [`test_texture`] with the `D3D12_RESOURCE_FLAGS` `flags`.
+#[cfg(test)]
+pub(crate) fn test_texture_for(width: u64, height: u32, format: u32, layout: u32, flags: u32) -> This {
+    test_texture_with(width, height, format, layout, flags)
 }
 
 #[cfg(test)]
@@ -4505,7 +4537,7 @@ mod tests {
         let Some(host) = crate::host::host() else {
             return; // no host GPU here
         };
-        crate::texback::force(true);
+        let forced = crate::texback::forced();
         let null = std::ptr::null();
         let iid = &RESOURCE_IIDS[0];
         const UNORDERED_ACCESS: u32 = 0x8;
@@ -4583,7 +4615,7 @@ mod tests {
         // The title lets the second texture go before it submits the list.
         assert_eq!(slot::<Release>(freed, 0x10)(freed), 0);
         slot::<extern "system" fn(This, u32, *const This)>(queue, 0x50)(queue, 1, &list);
-        crate::texback::force(false);
+        drop(forced);
         // SAFETY: the textures' title memory, inside our heap; the
         // submission has run.
         let memory = |p: usize| unsafe { std::slice::from_raw_parts(p as *const u8, size) }.to_vec();
@@ -4617,7 +4649,7 @@ mod tests {
             eprintln!("SKIPPED a_metal_texture_shaders_wrote_lands_tiled_in_title_memory: no Metal bridge");
             return;
         };
-        crate::texback::force(true);
+        let forced = crate::texback::forced();
         let null = std::ptr::null();
         let iid = &RESOURCE_IIDS[0];
         let desc = ResourceDesc { flags: UNORDERED, ..texture(64, 64, 16, 3) };
@@ -4674,7 +4706,7 @@ mod tests {
         // Release the second texture before landing: its ticket must prevent any write.
         assert_eq!(slot::<Release>(freed, 0x10)(freed), 0);
         crate::texback::land_all_metal(&backs);
-        crate::texback::force(false);
+        drop(forced);
         // SAFETY: the textures' title memory, inside our heap.
         let memory = |p: usize| unsafe { std::slice::from_raw_parts(p as *const u8, size) }.to_vec();
         let landed = memory(at);
@@ -4696,6 +4728,55 @@ mod tests {
         for r in [image, h] {
             assert_eq!(slot::<Release>(r, 0x10)(r), 0);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires the Metal bridge"]
+    fn metal_water_xor_lands_in_title_memory() {
+        let m = crate::metal::metal().expect("Metal bridge");
+        let desc = ResourceDesc { flags: RENDER_TARGET, ..texture(256, 256, 41, 1) };
+        let null = std::ptr::null();
+        let mut image = null;
+        assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut image), S_OK);
+        let (layout, at, size) = title_texture(image).unwrap();
+        assert_eq!(layout.desc.swizzle, texture::Swizzle::SW_64KB_R_X);
+        assert_eq!(at % 65536, 0);
+        assert_eq!(size, 256 * 1024);
+        let target = crate::texback::MetalTarget::new(image);
+        if !crate::texback::water_xor() {
+            assert!(target.is_none());
+            assert_eq!(slot::<Release>(image, 0x10)(image), 0);
+            return;
+        }
+        let target = target.expect("256x256 R32_FLOAT copy-back");
+        let mt = crate::metal::texture::texture(image).unwrap();
+        let src = m.new_buffer(size).unwrap();
+        // SAFETY: the CPU mapping of the staging buffer, before submission.
+        let words = unsafe { std::slice::from_raw_parts_mut(src.cpu as *mut u32, size / 4) };
+        for (i, word) in words.iter_mut().enumerate() {
+            *word = i as u32;
+        }
+        let mut stream = crate::metal::Stream::default();
+        stream.upload(src.handle, 0, 1024, size as u64, mt.handle, 0, 0, [0; 3], [256, 256, 1]);
+        stream.barrier();
+        let (back, _keep) = crate::texback::record_metal(&mut stream, target).unwrap();
+        let serial = m.submit(&mut stream).unwrap();
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        crate::texback::land_all_metal(&[back]);
+        // SAFETY: the live image owns this range and the GPU has finished.
+        let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, size) };
+        // Second float of each 128x128 block: all nonzero. The high
+        // coordinate bits also change the address inside the block.
+        let offsets = match crate::console::current() {
+            crate::console::Console::SeriesS => [0, 0x18000, 0x24000, 0x3c000],
+            crate::console::Console::SeriesX => [0, 0x18100, 0x20100, 0x38000],
+        };
+        for (offset, index) in offsets.into_iter().zip([1u32, 129, 32769, 32897]) {
+            assert_eq!(bytes[offset + 4..offset + 8], index.to_le_bytes());
+        }
+        m.release(src.handle);
+        assert_eq!(slot::<Release>(image, 0x10)(image), 0);
     }
 
     /// Two queues, as the title's: a compute list copies a buffer,

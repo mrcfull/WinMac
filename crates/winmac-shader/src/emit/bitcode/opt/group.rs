@@ -39,6 +39,10 @@ pub(super) struct Did {
     pub cut: bool,
     /// Barriers the group met at.
     pub met: u32,
+    /// Instructions run, once for each wave that ran one in some lane.
+    pub ran: u64,
+    /// Reads of memory and textures, once for each lane that made one.
+    pub reads: u64,
 }
 
 const NOWHERE: usize = usize::MAX;
@@ -68,10 +72,30 @@ pub(super) struct Group<'a> {
     vals: Vec<Vec<Option<u64>>>,
     shared: HashMap<u64, u64>,
     did: Did,
+    part: Option<&'a Part>,
+}
+
+/// A part of a program run by itself ([`Group::part`]): what is made before it is made up, one value for the whole wave
+/// for the instructions of `same`, another in each thread for the rest.
+pub(super) struct Part {
+    pub start: usize,
+    pub stop: usize,
+    pub same: std::collections::HashSet<u32>,
+    /// What each thread has made of these when it is through is what it did, after the joins of `stop`.
+    pub kept: Vec<V>,
 }
 
 impl<'a> Group<'a> {
+    /// One wave through `part`.
+    pub(super) fn part(m: &'a Module, seed: u64, part: &'a Part) -> Did {
+        Self::go(m, seed, [32, 1, 1], false, Some(part))
+    }
+
     pub(super) fn run(m: &'a Module, seed: u64, size: [u32; 3], back: bool) -> Did {
+        Self::go(m, seed, size, back, None)
+    }
+
+    fn go(m: &'a Module, seed: u64, size: [u32; 3], back: bool, part: Option<&'a Part>) -> Did {
         let threads = size.iter().product::<u32>() as usize;
         let live = m.live();
         let mut g = Group {
@@ -85,11 +109,12 @@ impl<'a> Group<'a> {
             vals: vec![vec![None; m.insts.len()]; threads],
             shared: HashMap::new(),
             did: Did { threads: vec![Vec::new(); threads], ..Did::default() },
+            part,
         };
         let mut waves: Vec<Wave> = (0..threads.div_ceil(WAVE))
             .map(|w| {
                 let n = WAVE.min(threads - w * WAVE);
-                Wave { at: vec![0; n], from: vec![NOWHERE; n], path: vec![Vec::new(); n], waits: None, blocks: 0 }
+                Wave { at: vec![part.map_or(0, |p| p.start); n], from: vec![NOWHERE; n], path: vec![Vec::new(); n], waits: None, blocks: 0 }
             })
             .collect();
         loop {
@@ -116,7 +141,15 @@ impl<'a> Group<'a> {
 
     fn value(&self, t: usize, v: V) -> Result<u64, String> {
         match v {
-            V::Inst(i) => self.vals[t][i as usize].ok_or_else(|| format!("%{i} read before it ran")),
+            V::Inst(i) => match (self.vals[t][i as usize], self.part) {
+                (Some(x), _) => Ok(x),
+                (None, Some(p)) => {
+                    let who = if p.same.contains(&i) { u64::MAX } else { t as u64 };
+                    let x = hash(self.seed, &[21, u64::from(i), who]);
+                    Ok(fit(self.m, self.m.insts[i as usize].ty, small(self.seed, x)))
+                }
+                (None, None) => Err(format!("%{i} read before it ran")),
+            },
             V::Const(c) => Ok(constant(self.m, c, self.seed)),
             V::Global(g) => Ok(hash(self.seed, &[1, u64::from(g)])),
             V::Func(f) => Ok(hash(self.seed, &[2, u64::from(f)])),
@@ -141,8 +174,18 @@ impl<'a> Group<'a> {
                         return Ok(());
                     }
                     let lanes: Vec<usize> = (0..wave.at.len()).filter(|l| wave.at[*l] == b).collect();
-                    for l in lanes {
-                        self.joins(first + l, b, wave.from[l], &wave.path[l])?;
+                    for &l in &lanes {
+                        if self.part.is_none() || wave.from[l] != NOWHERE {
+                            self.joins(first + l, b, wave.from[l], &wave.path[l])?;
+                        }
+                    }
+                    if let Some(p) = self.part.filter(|p| p.stop == b) {
+                        for &l in &lanes {
+                            let kept: Result<Vec<u64>, String> = p.kept.iter().map(|&v| self.value(first + l, v)).collect();
+                            self.did.threads[first + l].push(("through".into(), kept?));
+                            wave.at[l] = NOWHERE;
+                        }
+                        continue;
                     }
                     (b, 0)
                 }
@@ -228,6 +271,10 @@ impl<'a> Group<'a> {
             for &v in &ops {
                 a.push(self.value(first + l, v)?);
             }
+        }
+        self.did.ran += 1;
+        if matches!(inst.op, Op::Load(_)) || matches!(inst.op, Op::Call(f, _) if self.effects[f as usize] == Effect::Reads) {
+            self.did.reads += lanes.len() as u64;
         }
         let (seed, ty) = (self.seed, inst.ty);
         let fresh = |p: u64| hash(seed, &[7, p]);

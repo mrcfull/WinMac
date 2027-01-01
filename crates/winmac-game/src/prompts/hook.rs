@@ -127,13 +127,7 @@ fn pick() -> Option<Style> {
 static LOGGED: AtomicU8 = AtomicU8::new(u8::MAX);
 
 fn choice_code(style: Option<Style>) -> u8 {
-    match style {
-        None => 0,
-        Some(Style::KeyCaps) => 1,
-        Some(Style::PlayStation) => 2,
-        Some(Style::Nintendo) => 3,
-        Some(Style::MenuKeys) => 4,
-    }
+    look_index(style) as u8
 }
 
 /// Logs what the title loads the icon movie with, when it changed.
@@ -143,7 +137,7 @@ fn log_choice(style: Option<Style>) {
     }
     match style {
         None => tracing::info!("prompts: the title loads the icon movie with its Xbox pictures"),
-        Some(Style::KeyCaps | Style::MenuKeys) => tracing::info!("prompts: the title loads the icon movie with key caps"),
+        Some(Style::KeyCaps | Style::MenuKeys | Style::DriveKeys | Style::FlightKeys) => tracing::info!("prompts: the title loads the icon movie with key caps"),
         Some(Style::PlayStation) => {
             tracing::info!("prompts: the title loads the icon movie with PlayStation symbols");
         }
@@ -341,7 +335,7 @@ impl<'a> InMemory<'a> {
 /// title's screen stayed black (measured on the supported build).
 fn address_text(movie: &[u8], name: &str) -> Option<CString> {
     CString::new(format!(
-        "memory:${:016X},{},0:darner:{name}",
+        "memory:${:016X},{},0:winmac:{name}",
         movie.as_ptr().addr(),
         movie.len()
     ))
@@ -447,7 +441,7 @@ fn redrawn(
         if refused_before(&kept) {
             return Ok(None);
         }
-        if kept.drawn.len() >= MOST_DRAWN {
+        if kept.drawn.len() >= MOST_DRAWN * super::LOOKS.len() {
             drop(kept);
             warn_once(Warning::TooManyMovies);
             return Ok(None);
@@ -469,7 +463,7 @@ fn redrawn(
             });
             drop(kept);
             match style {
-                Style::KeyCaps | Style::MenuKeys => tracing::info!(
+                Style::KeyCaps | Style::MenuKeys | Style::DriveKeys | Style::FlightKeys => tracing::info!(
                     bytes = redrawn.len(),
                     "prompts: key caps drawn into the icon movie"
                 ),
@@ -489,7 +483,7 @@ fn redrawn(
         Err(Refusal::NothingDrawn) => Warning::NothingDrawn,
     };
     let mut kept = kept();
-    if kept.refused.len() < MOST_DRAWN && !refused_before(&kept) {
+    if kept.refused.len() < MOST_DRAWN * super::LOOKS.len() && !refused_before(&kept) {
         kept.refused.push((style, original.into()));
     }
     drop(kept);
@@ -704,13 +698,7 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
 static EXPORTED: [AtomicU64; super::LOOKS.len()] = [const { AtomicU64::new(0) }; super::LOOKS.len()];
 
 fn look_index(style: Option<Style>) -> usize {
-    match style {
-        None => 0,
-        Some(Style::KeyCaps) => 1,
-        Some(Style::PlayStation) => 2,
-        Some(Style::Nintendo) => 3,
-        Some(Style::MenuKeys) => 4,
-    }
+    super::LOOKS.iter().position(|&look| look == style).expect("registered prompt style")
 }
 
 fn note_exported(exported: &[Exported]) {
@@ -729,6 +717,47 @@ fn live_names() -> &'static [Box<[u8]>] {
     })
 }
 
+// The four live clips can run in any order. Keep companion probes for
+// a few frames, never for the whole session like the first-use log.
+#[derive(Default)]
+struct GaugeGroup {
+    seen: [AtomicU64; 3],
+}
+
+impl GaugeGroup {
+    fn select(&self, index: usize, style: Option<Style>, now: u64) -> Option<Style> {
+        if let Some(slot) = self.seen.get(index) {
+            slot.store(now, Ordering::Relaxed);
+            return style;
+        }
+        if !matches!(style, Some(Style::KeyCaps | Style::DriveKeys | Style::FlightKeys | Style::MenuKeys)) {
+            return style;
+        }
+        let paired = self.seen.iter().all(|slot| {
+            let at = slot.load(Ordering::Relaxed);
+            at != 0 && now.saturating_sub(at) <= 250
+        });
+        Some(if paired { Style::DriveKeys } else { Style::KeyCaps })
+    }
+}
+
+#[test]
+fn single_gauge_recovers_after_paired_sticks() {
+    let group = GaugeGroup::default();
+    let drag = Some(Style::KeyCaps);
+    let spin = Some(Style::DriveKeys);
+    assert_eq!(group.select(3, spin, 1), drag);
+    group.select(0, drag, 2);
+    group.select(2, drag, 3);
+    assert_eq!(group.select(3, drag, 4), drag);
+    group.select(1, drag, 5);
+    assert_eq!(group.select(3, drag, 45), spin);
+    for pad in [None, Some(Style::PlayStation), Some(Style::Nintendo)] {
+        assert_eq!(group.select(3, pad, 46), pad);
+    }
+    assert_eq!(group.select(3, spin, 300), drag);
+}
+
 /// The class to look up in place of `name`: an icon class of the title's
 /// becomes that icon's live class, which shows every look, when every icon
 /// movie served exports it; the live icons' probe becomes the marker of the
@@ -736,6 +765,14 @@ fn live_names() -> &'static [Box<[u8]>] {
 fn redirected(name: &[u8]) -> Option<&'static [u8]> {
     if name == LOOK_PROBE {
         return Some(LOOK_MARKERS[look_index(pick())]);
+    }
+    if name.starts_with(b"wm_look.") {
+        let index = super::GAUGE_PROBES.iter().position(|(_, probe)| *probe == name)?;
+        static GROUP: OnceLock<GaugeGroup> = OnceLock::new();
+        static START: OnceLock<std::time::Instant> = OnceLock::new();
+        let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+        let style = GROUP.get_or_init(GaugeGroup::default).select(index, pick(), now);
+        return Some(LOOK_MARKERS[look_index(style)]);
     }
     name.strip_prefix(ICON_CLASS)?;
     let number = icon_number(name).filter(|&number| number < u64::BITS)?;
@@ -889,7 +926,7 @@ mod tests {
             Some(InMemory {
                 address: movie.as_ptr().addr(),
                 len: 9,
-                tag: "darner:our.movie",
+                tag: "winmac:our.movie",
             })
         );
     }
@@ -989,13 +1026,7 @@ mod tests {
     static WANTED: AtomicU8 = AtomicU8::new(1);
 
     fn want(style: Option<Style>) {
-        let code = match style {
-            None => 0,
-            Some(Style::KeyCaps) => 1,
-            Some(Style::PlayStation) => 2,
-            Some(Style::Nintendo) => 3,
-            Some(Style::MenuKeys) => 4,
-        };
+        let code = super::choice_code(style);
         WANTED.store(code, Ordering::Relaxed);
     }
 
@@ -1012,12 +1043,14 @@ mod tests {
         assert!(
             CHOICE
                 .set(Choice {
-                    styles: vec![Style::KeyCaps, Style::PlayStation, Style::Nintendo, Style::MenuKeys],
+                    styles: vec![Style::KeyCaps, Style::PlayStation, Style::Nintendo, Style::MenuKeys, Style::DriveKeys, Style::FlightKeys],
                     pick: Box::new(|| match WANTED.load(Ordering::Relaxed) {
                         1 => Some(Style::KeyCaps),
                         2 => Some(Style::PlayStation),
                         3 => Some(Style::Nintendo),
                         4 => Some(Style::MenuKeys),
+                        5 => Some(Style::DriveKeys),
+                        6 => Some(Style::FlightKeys),
                         _ => None,
                     }),
                 })
@@ -1037,7 +1070,7 @@ mod tests {
         let served = ask(3, &name, &one);
         assert_eq!(served.len(), 1);
         let ours = InMemory::parse(&served[0]).unwrap();
-        assert_eq!(ours.tag, "darner:our.movie");
+        assert_eq!(ours.tag, "winmac:our.movie");
         assert_ne!(ours.address, icons.as_ptr().addr());
         // Only a movie loaded by a movie is answered with the copy.
         assert_eq!(ask(2, &name, &one), [""; 0]);
@@ -1062,7 +1095,7 @@ mod tests {
         let symbols = ask(3, &name, &two);
         assert_eq!(symbols.len(), 1);
         assert_ne!(symbols, served);
-        assert_eq!(InMemory::parse(&symbols[0]).unwrap().tag, "darner:our.movie");
+        assert_eq!(InMemory::parse(&symbols[0]).unwrap().tag, "winmac:our.movie");
         // The title's own Xbox pictures are served as our copy too, so that
         // it carries every look's alternate classes.
         want(None);
@@ -1102,7 +1135,7 @@ mod tests {
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[0]));
         // Other classes, and icons no copy exports, are looked up as asked.
         assert_eq!(redirected(b"platform_xbsx.input_icons.Main"), None);
-        assert_eq!(redirected(b"rockstar.input_icons.InputIconV2"), None);
+        assert_eq!(redirected(b"another.input_icons.InputIconV2"), None);
         let all = exported.iter().fold(0, |all, &look| all | look);
         let missing = (0..u64::BITS).find(|&n| all & (1 << n) == 0).unwrap();
         assert_eq!(
@@ -1128,6 +1161,8 @@ mod tests {
             (Some(Style::PlayStation), 2),
             (Some(Style::Nintendo), 3),
             (Some(Style::MenuKeys), 4),
+            (Some(Style::DriveKeys), 5),
+            (Some(Style::FlightKeys), 6),
             (Some(Style::KeyCaps), 1),
         ] {
             want(style);

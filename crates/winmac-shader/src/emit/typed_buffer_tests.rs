@@ -378,6 +378,93 @@ fn integer_typed_bits_survive_srv_and_uav_round_trips() {
     assert!(ran > 0, "no adapter supports typed buffer loads and stores");
 }
 
+/// A program that takes a raw buffer from the resource heap itself (s1) at the index in s0, and loads from it or
+/// stores to it (`write`).
+fn heap_raw(write: bool) -> lower::Lowered {
+    let access = if write {
+        [0xE070_1000, 0x8002_0200] // buffer_store_dword v2, v0, s[8:11], 0 offen
+    } else {
+        [0xE030_1000, 0x8002_0200] // buffer_load_dword v2, v0, s[8:11], 0 offen
+    };
+    let mut code: Vec<u32> = vec![
+        0x8F04_8500, // s_lshl_b32 s4, s0, 5
+        0xBE86_0301, // s_mov_b32 s6, s1
+        0xBE87_0380, // s_mov_b32 s7, 0
+        0xF408_0203, 0x0800_0000, // s_load_dwordx4 s[8:11], s[6:7], s4
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    ];
+    code.extend(access);
+    code.extend([
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xBF81_0000, // s_endpgm
+    ]);
+    let param = |root, user_data| RootParam {
+        root,
+        table_offset_dwords: 0,
+        sgprs: 1,
+        base_register: 0,
+        user_data,
+        slot: user_data,
+    };
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![param(RootType::Constants, 0), param(RootType::ResourceHeap, 1)],
+        used: Vec::new(),
+        io: StageIo::Cs(ComputeIo { rsrc2: 2 << 1, threads: [32, 1, 1] }),
+        code: code.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    lower::lower(&lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+        atomic_locks: false,
+        atomic_lock_rounds: false,
+        atomic_umax: false,
+        bias_as_gradients: false,
+        narrow_waves: false,
+        halves_local: Default::default(),
+        mac: Default::default(),
+        host_wave32: false,
+        view_marks: false,
+    })
+    .expect("lower")
+}
+
+/// With `clean::SLOT_NULLS` a raw buffer read at a computed heap index is not looked up in the view-stride table for
+/// what its slot holds; a write still is (a ray-tracing structure's slot has an address a write would break).
+#[test]
+fn only_heap_buffer_reads_leave_null_slots_to_the_heap() {
+    for write in [false, true] {
+        assert_eq!(heap_raw(write).root_srvs, [VIEW_STRIDES], "write {write}: asked without the switch");
+    }
+    let _one = super::shader::CleanScope::new(super::clean::SLOT_NULLS);
+    assert!(heap_raw(false).root_srvs.is_empty(), "a read is not asked for");
+    assert_eq!(heap_raw(true).root_srvs, [VIEW_STRIDES], "a write is");
+}
+
+/// With `clean::TYPED_ONE` every typed access is one call through the float view, and the view's kind is not asked for.
+#[test]
+fn typed_accesses_through_the_float_view_alone() {
+    let _one = super::shader::CleanScope::new(super::clean::TYPED_ONE);
+    let l = lowered();
+    let c = &l.typed_buffer_calls;
+    assert_eq!([c.loads[0].len(), c.loads[1].len(), c.stores[0].len(), c.stores[1].len()], [2, 0, 1, 0]);
+    assert!(l.root_srvs.is_empty(), "no table is read: {:?}", l.root_srvs);
+}
+
 /// With `typed_gap` every typed load and store (and nothing else) takes the
 /// view's gap from the view-stride table: more table reads, the same calls
 /// otherwise; without it the translation is the one it was.

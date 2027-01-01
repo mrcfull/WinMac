@@ -289,11 +289,8 @@ pub fn run(
     let total = Mutex::new(Tally::default());
     let started = std::time::Instant::now();
     for root in &paths {
-        for entry in walkdir::WalkDir::new(root)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
+        for entry in crate::discovery::files(root) {
+            if entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
                 continue;
             }
             let Ok(data) = std::fs::read(entry.path()) else {
@@ -464,11 +461,17 @@ fn warm_stamp(dir: &Path, pack: &Path) -> Option<PathBuf> {
         "WINMAC_OUTPUT",
         "WINMAC_CONSOLE",
         "WINMAC_CONSERVATIVE_HIZ",
+        "WINMAC_MAKEUP_FIX",
+        "WINMAC_CUBE_ARRAYS",
+        "WINMAC_KEEP_LEGACY_ZERO",
+        "WINMAC_LIGHT_LIMITS",
+        "WINMAC_LANE_BRANCHES",
         "WINMAC_GPU",
         "WINMAC_PREWARM_METAL",
         "WINMAC_METAL_MTL4_COMPILER",
         "WINMAC_METAL_IR_FLAGS",
         "WINMAC_METAL_BOUNDS",
+        "WINMAC_METAL_BOUNDS_FOR",
         "WINMAC_METAL_NATIVE_SAMPLES",
         "WINMAC_METAL_F16_RNE",
         "WINMAC_METAL_REQ_TPG",
@@ -486,6 +489,13 @@ fn warm_stamp(dir: &Path, pack: &Path) -> Option<PathBuf> {
                 key.update(value.as_encoded_bytes());
             }
         }
+    }
+    if winmac_gpu::full_reflections::on() {
+        key.update(b"full reflections");
+    }
+    // The default list of the programs that keep their bounds checks: a longer one makes other pipelines.
+    if let Some(list) = winmac_gpu::title_defaults::built_in().bounds_for {
+        key.update(list.as_bytes());
     }
     if let Some(m) = winmac_gpu::pipeline::msc_lib_metadata() {
         key.update(&m.len().to_le_bytes());
@@ -559,12 +569,11 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
     let counts = [const { AtomicUsize::new(0) }; 3];
     // Metal Stage-2 IR warmed, compute PSOs built, compute PSOs already cached, Metal failures.
     let metal_counts = [const { AtomicUsize::new(0) }; 4];
+    // A file that could not be read through must not be stamped as warmed.
+    let read_failed = std::sync::atomic::AtomicBool::new(false);
     for root in &paths {
-        for entry in walkdir::WalkDir::new(root)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
+        for entry in crate::discovery::files(root) {
+            if entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
                 continue;
             }
             let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(threads.max(1) * 4);
@@ -574,9 +583,14 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
             let discovered = AtomicUsize::new(0);
             let path = entry.path();
             std::thread::scope(|s| {
+                // No messages per container. The last sender drops when discovery
+                // and all workers finish, waking the reporter even for empty files.
+                let (running, finished) = std::sync::mpsc::channel();
                 let workers: Vec<_> = (0..threads.max(1))
                     .map(|_| {
+                        let worker = running.clone();
                         s.spawn(|| {
+                            let _running = worker;
                             loop {
                                 let bytes = match lock(&rx).recv() {
                                     Ok(bytes) => bytes,
@@ -650,15 +664,19 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
                         })
                     })
                     .collect();
-                let producer = s.spawn(|| {
-                    let _ = crate::discovery::visit_with_total(
+                s.spawn(|| {
+                    let _running = running;
+                    if let Err(e) = crate::discovery::visit_with_total(
                         path,
                         |est| total.store(est, Ordering::Release),
                         |bytes| {
                             discovered.fetch_add(1, Ordering::Relaxed);
                             tx.send(bytes.into_owned()).is_ok()
                         },
-                    );
+                    ) {
+                        tracing::warn!("{}: read failed: {e}", path.display());
+                        read_failed.store(true, Ordering::Relaxed);
+                    }
                     drop(tx);
                 });
                 let [c, t, r] = &counts;
@@ -669,7 +687,7 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
                     "containers",
                     &taken,
                     started,
-                    &producer,
+                    &finished,
                     &workers,
                     || {
                         let n = |a: &AtomicUsize| a.load(Ordering::Relaxed);
@@ -726,7 +744,8 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
             println!("metal_archive {summary}");
         }
     }
-    if let Some(path) = stamp.filter(|_| cached + translated > 0 && bytes > 0 && metal_ran) {
+    let complete = !read_failed.into_inner();
+    if let Some(path) = stamp.filter(|_| complete && cached + translated > 0 && bytes > 0 && metal_ran) {
         std::fs::write(path, WARM_DONE)?;
     }
     if pipelines {
@@ -785,14 +804,14 @@ pub(crate) fn report<T>(
 /// Like [`report`], but runs concurrently with a streaming discovery producer
 /// so progress lines (and the macOS prewarm progress window) update while the
 /// bounded channel is still being fed.
-fn report_streaming<P, T>(
+fn report_streaming<T>(
     file: &Path,
     total: &AtomicUsize,
     discovered: &AtomicUsize,
     what: &str,
     next: &AtomicUsize,
     started: std::time::Instant,
-    producer: &std::thread::ScopedJoinHandle<'_, P>,
+    finished: &std::sync::mpsc::Receiver<()>,
     workers: &[std::thread::ScopedJoinHandle<'_, T>],
     extra: impl Fn() -> String,
 ) {
@@ -837,23 +856,45 @@ fn report_streaming<P, T>(
             extra()
         ))
     };
-    let mut shown = std::time::Instant::now();
-    while !producer.is_finished() || !workers.iter().all(|w| w.is_finished()) {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        if shown.elapsed() >= every {
-            shown = std::time::Instant::now();
-            if let Some(line) = format_line(false) {
-                if terminal {
-                    eprint!("\r{line}");
-                } else {
-                    eprintln!("{line}");
-                }
+    while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = finished.recv_timeout(every) {
+        if let Some(line) = format_line(false) {
+            if terminal {
+                eprint!("\r{line}");
+            } else {
+                eprintln!("{line}");
             }
         }
     }
     if let Some(line) = format_line(true) {
         eprintln!("{}{line}", if terminal { "\r" } else { "" });
     }
+}
+
+#[test]
+fn streaming_report_wakes_on_completion_before_threads_exit() {
+    use std::sync::mpsc::channel;
+    let (running, finished) = channel();
+    let (release, wait) = channel();
+    let reports = std::cell::Cell::new(0);
+    let jobs = AtomicUsize::new(1);
+    std::thread::scope(|s| {
+        let worker = s.spawn(move || {
+            // Hold the thread open after its work ends. A reporter waiting on
+            // thread exit instead of completion would leave us waiting here.
+            drop(running);
+            wait.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        });
+        report_streaming(
+            Path::new("fixture"), &jobs, &jobs, "containers", &jobs,
+            std::time::Instant::now(), &finished, &[worker],
+            || {
+                reports.set(reports.get() + 1);
+                String::new()
+            },
+        );
+        release.send(()).unwrap();
+    });
+    assert_eq!(reports.get(), 1);
 }
 
 #[cfg(windows)]

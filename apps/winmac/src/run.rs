@@ -96,6 +96,18 @@ fn check_cpu_features() -> Result<()> {
     check_cpu_features_with(has_avx2, skip.as_deref())
 }
 
+fn launch_config(exe: &Path) -> Result<winmac_core::Config> {
+    let cfg = winmac_core::Config::load()?;
+    // The executable's parent supplies G: even when the configuration is stale.
+    if let Err(error) = crate::check_game_dir(&cfg) {
+        eprintln!(
+            "warning: {error}. Using the directory of the explicit executable {}",
+            exe.display()
+        );
+    }
+    Ok(cfg)
+}
+
 #[cfg(windows)]
 pub fn run(
     exe: &Path,
@@ -130,7 +142,7 @@ pub fn run(
             winmac_hle::modules::xmem::low_guards::install();
         }
     }
-    let cfg = winmac_core::Config::load()?;
+    let cfg = launch_config(exe)?;
     // Before the import registry is first used: it holds the module only
     // when the host's FidelityFX serves.
     winmac_hle::modules::fidelityfx::use_host_dir(cfg.fidelityfx_dir.as_deref());
@@ -192,9 +204,18 @@ pub fn run(
     winmac_hle::runtime::set_image_path(image.base(), exe);
     // Driving keys and direct mouse look (supported build only). No title thread runs yet.
     let xbox = winmac_hle::modules::gameinput::xbox_layout();
-    if !xbox {
+    let scene = winmac_loader::scene::wanted() && winmac_gpu::wine_darwin();
+    if !xbox || scene {
         // SAFETY: `image` is the mapped title.
         unsafe { winmac_hle::modules::title_controls::install(image.base()) };
+    }
+    // A benchmark scene (`WINMAC_BENCHMARK=1` with `WINMAC_SCENE=<file>`; docs/scenes.md). Off unless asked for.
+    if scene {
+        // SAFETY: the image is mapped and no title thread runs yet.
+        match unsafe { winmac_loader::scene::install(image.base(), image.info()) } {
+            Ok(scene) => println!("benchmark      on: scene {} version {}, {} s", scene.id, scene.version, scene.seconds),
+            Err(why) => println!("benchmark      not applied: {why}"),
+        }
     }
     // mac, diagnostics: every thread's stack while a frame is overdue
     // (`WINMAC_METAL_HITCH_STACKS` with `WINMAC_METAL_HITCH_MS`; off unless set).
@@ -237,9 +258,10 @@ pub fn run(
         let (count, found) = winmac_loader::amd_sites::translate_insertq_found(image.base() as usize, image.info());
         println!("insertq        {count} of {} found translated to SSE2 {}", found.len(), sites(&found));
     }
-    // The title's hang watchdog off, for world loads from slow storage.
+    // The title's hang watchdog off, for world loads from slow storage; left on, a crash report names it.
     #[cfg(windows)]
-    if std::env::var_os("WINMAC_NO_HANG_WATCHDOG").is_some_and(|v| v != "0") {
+    {
+        let off = std::env::var_os("WINMAC_NO_HANG_WATCHDOG").is_some_and(|v| v != "0");
         // All of them or none: every site is compared before the first is written.
         let (patches, origin) = crate::tables::hang_watchdog(None);
         let size = image.info().size_of_image as usize;
@@ -251,6 +273,15 @@ pub fn run(
                 || unsafe { std::slice::from_raw_parts((image.base() + *rva as usize) as *const u8, old.len()) } != &old[..]
         });
         match (patches.is_empty(), differs) {
+            (false, None) if !off => {
+                let at = |rva: u32| image.base() as usize + rva as usize;
+                let sites = patches.iter().map(|(rva, ..)| *rva);
+                if let (Some(first), Some(last)) = (sites.clone().min(), sites.max()) {
+                    // The last jump lands just past itself: its crash path counts too.
+                    winmac_loader::note_hang_check(at(first)..at(last) + 0x20);
+                }
+            }
+            _ if !off => {}
             (true, _) => println!("hang watchdog  left on: no patch in the table ({origin})"),
             (false, Some((rva, ..))) => println!("hang watchdog  left on: unexpected bytes at +{rva:#x} ({origin})"),
             (false, None) => {
@@ -321,21 +352,6 @@ pub fn run(
             }
         };
         winmac_gpu::heap_reports::hooked(image.base(), size, done, wanted);
-    }
-    // macOS port: a way out of a title lookup that can loop forever
-    // (winmac_loader::probe_guard); off unless asked for.
-    let guard_lookup = std::env::var("WINMAC_GUARD_LOOKUP").as_deref() == Ok("1");
-    if guard_lookup {
-        match crate::tables::probe_guard(None) {
-            Ok((table, origin)) => match winmac_loader::probe_guard::patch(image.base() as u64, &table) {
-                Ok(()) => println!(
-                    "lookup guard   on: the lookup whose probe loop ends at +{:#x} gives up when its key is absent ({origin})",
-                    table.site.0
-                ),
-                Err(why) => println!("lookup guard   not applied: {why} ({origin})"),
-            },
-            Err(why) => println!("lookup guard   not applied: {why}"),
-        }
     }
     // macOS port: the title's time budget for placing map pieces, made
     // larger (winmac_loader::map_budget); off unless asked for.
@@ -419,6 +435,10 @@ pub fn run(
             Err(why) => println!("stream budget  not applied: {why}"),
         }
     }
+    // macOS port: how many lamps get a new shadow map in a frame (`WINMAC_LAMP_SHADOWS`); nothing without the switch.
+    // SAFETY: the image is mapped, whole, at its base.
+    #[cfg(windows)]
+    unsafe { winmac_gpu::lamps::find(image.base() as usize) };
     // macOS port: the longest step the title's clamped timers take in a
     // frame, made longer (winmac_loader::time_step); off unless asked for.
     if let Ok(asked) = std::env::var(winmac_loader::time_step::SWITCH) {
@@ -677,6 +697,20 @@ pub fn run(
         Console::SeriesS => winmac_hle::console::Console::SeriesS,
     });
     println!("console        {}", winmac_hle::console::current().name());
+    if winmac_gpu::pro_look::on() {
+        crate::title_render::pro_targets(
+            image.base(),
+            image.info().size_of_image as usize,
+            series_s,
+            output_size,
+            over_ultrawide || ultrawide_env,
+        )?;
+        println!(
+            "pro look       on: the title's picture settings turned up (WINMAC_PRO_LOOK=1), {}{}",
+            if winmac_gpu::pro_look::rays() { "those of its rays too" } else { "but for those of its rays, which this run doesn't trace" },
+            if matches!(console, Console::SeriesS) { "; it is meant for Series X (WINMAC_CONSOLE=series-x)" } else { "" },
+        );
+    }
     let dlls = winmac_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
         println!("title dll      {name} at {:#x}", dll.base());
@@ -735,6 +769,8 @@ pub fn run(
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    // SAFETY: the title's imports are bound and its threads have not started.
+    unsafe { crate::skip_intro::install(&image) };
     // SAFETY: bound, before any title thread starts. The vehicle observer
     // checks the code locations and the call before installing.
     unsafe { vehicle_notch::install(&image) };
@@ -762,14 +798,17 @@ pub fn run(
         let mode = prompt_mode.unwrap_or_default();
         let renderer: Option<(Vec<Style>, hook::Pick)> = if prompts && mode == "auto" {
             input::prompts::enable();
-            Some((vec![Style::PlayStation, Style::KeyCaps, Style::MenuKeys], Box::new(input::prompts::current)))
+            Some((
+                vec![Style::PlayStation, Style::Nintendo, Style::KeyCaps, Style::MenuKeys],
+                Box::new(input::prompts::current),
+            ))
         } else {
             let style = match mode.as_str() {
                 "xbox" => None,
                 "ps5" | "ps4" | "playstation" => Some(Style::PlayStation),
                 "nintendo" => Some(Style::Nintendo),
-                _ => input::bound_keys().map(|(keys, menu)| {
-                    prompts::use_bound_keys(keys, menu);
+                _ => input::bound_keys().map(|keys| {
+                    prompts::use_bound_keys(keys);
                     if let Some(spin) = input::spin_key() {
                         prompts::use_spin_key(spin);
                     }
@@ -781,15 +820,18 @@ pub fn run(
                 if style == Style::KeyCaps {
                     styles.push(Style::MenuKeys);
                 }
-                let pick = move || Some(if style == Style::KeyCaps && input::menu_prompts() {
-                    Style::MenuKeys
+                let pick = move || Some(if style == Style::KeyCaps {
+                    input::keyboard_style()
                 } else {
                     style
                 });
                 (styles, Box::new(pick) as hook::Pick)
             })
         };
-        if let Some((styles, pick)) = renderer {
+        if let Some((mut styles, pick)) = renderer {
+            if styles.contains(&Style::KeyCaps) && input::context_prompts() {
+                styles.extend([Style::DriveKeys, Style::FlightKeys]);
+            }
             // The supported build's, from prex-xo's WinMac prompt port (a16f0bf).
             let offsets = prompts::HookOffsets {
                 movie_address_builder: prompts::PointerOffset(0x62f_3388),
@@ -810,21 +852,75 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(0);
     }
-    // The supported build's range allocator and rain height range races
-    // (`WINMAC_RANGE_FIX`, `WINMAC_RAIN_RANGE_FIX`), plus opt-in dynamic
-    // weather progression (`WINMAC_WEATHER_FIX=1`) and free-roam rain
-    // (`WINMAC_RAIN_FIX=1`).
+    // Two races in the title's own code (`WINMAC_RANGE_FIX`, `WINMAC_RAIN_RANGE_FIX`; on unless `0`).
     // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { crate::title_fixes::install(image.base()) };
+    unsafe {
+        crate::slot_lock::install(image.base(), image.info().size_of_image as usize);
+        crate::rain_volume::install(image.base(), image.info().size_of_image as usize);
+    }
+    // The title's bone matrices with less work (`WINMAC_BONE_MATRICES=1`).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    #[cfg(target_arch = "x86_64")]
+    unsafe { winmac_loader::bone_matrices::install(image.base(), image.info().size_of_image as usize) };
+    // The small network of the main characters in two GPU jobs (`WINMAC_CHARACTER_GRAPH=1`, native Metal).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::character_graph::install(image.base(), image.info().size_of_image as usize) };
     // Four rewrites of hot title code (`WINMAC_HOT_CODE`).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { winmac_loader::hot_code::install(image.base(), image.info().size_of_image as usize) };
+    // Hot functions of the title replaced by quicker ones that do the same (`WINMAC_PATH_TABLE=1`,
+    // `WINMAC_MIXER_FILTER=1`).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe {
+        let size = image.info().size_of_image as usize;
+        crate::path_table::install(image.base(), size);
+        crate::mixer_filter::install(image.base(), size);
+    }
+    // The title's search for hidden objects with less work (`WINMAC_HIDDEN_CHECK=1`).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    #[cfg(target_arch = "x86_64")]
+    unsafe { winmac_loader::hidden_check::install(image.base(), image.info().size_of_image as usize) };
     // The title's sound output stays open over a short stall (`WINMAC_AUDIO_PATIENCE_MS`).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { winmac_hle::modules::audio::patience::install(image.base(), image.info().size_of_image as usize) };
-    // Opt-in supported-build instance handle-table guard & lookup fix (`WINMAC_HANDLE_FIX=1`).
+    // The title's instance table is not emptied under its readers (`WINMAC_HANDLE_FIX=1`), and a lookup in it ends.
     // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { crate::handle_table::install(image.base()) };
+    let lookups_end = unsafe { crate::instance_table::install(image.base(), image.info().size_of_image as usize) };
+    // The small guard of the same lookup (`WINMAC_GUARD_LOOKUP=1`, winmac_loader::probe_guard) patches the same
+    // instructions: only where the fix above is off or could not be placed.
+    if !lookups_end && std::env::var("WINMAC_GUARD_LOOKUP").as_deref() == Ok("1") {
+        match crate::tables::probe_guard(None) {
+            Ok((table, origin)) => match winmac_loader::probe_guard::patch(image.base() as u64, &table) {
+                Ok(()) => println!(
+                    "lookup guard   on: the lookup whose probe loop ends at +{:#x} gives up when its key is absent ({origin})",
+                    table.site.0
+                ),
+                Err(why) => println!("lookup guard   not applied: {why} ({origin})"),
+            },
+            Err(why) => println!("lookup guard   not applied: {why}"),
+        }
+    }
+    // The title's wait events and table locks do not run out (`WINMAC_WAIT_EVENTS=1`).
+    // SAFETY: the mapped title image, never unmapped; no title thread runs yet.
+    unsafe { winmac_loader::wait_events::install(image.base()) };
+    // The texture streaming's pool of records made larger (`WINMAC_TEXTURE_ROOM=1`).
+    // SAFETY: the mapped title image, never unmapped; no title thread runs yet.
+    unsafe { winmac_loader::texture_records::install(image.base()) };
+    // A job whose object is gone is left out (`WINMAC_STALE_JOB_GUARD=1`).
+    let constants = winmac_loader::stale_jobs::constant_data(
+        image.info().sections.iter().map(|s| (s.name.as_str(), s.rva, s.virtual_size)),
+    );
+    // SAFETY: the mapped title image, never unmapped; no title thread runs yet.
+    unsafe { winmac_loader::stale_jobs::install(image.base(), constants) };
+    // Scripts' reads through a null address give 0 (`WINMAC_EMPTY_READS=1`).
+    // SAFETY: the mapped title image, never unmapped; no title thread runs yet.
+    unsafe { winmac_loader::empty_reads::install(image.base(), image.info().size_of_image as usize) };
+    // Two stops in the texture streaming (`WINMAC_MIP_GUARDS=1`; the other half is in `crate::mips`).
+    // SAFETY: the mapped title image, never unmapped; no title thread runs yet.
+    unsafe { winmac_loader::first_level::install(image.base()) };
+    // `WINMAC_JOB_BATCHES=<n>`: room for n times as many batches of jobs at once.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::job_batches::install(image.base()) };
     crate::weather::install(image.base());
     crate::rain::install(
         image.base(),
@@ -856,10 +952,23 @@ pub fn run(
             false,
         );
     }
+    // `WINMAC_FULL_CAMERA_TURN=1`: motion vectors have the camera's whole turn.
+    crate::camera_turn::install(image.base(), image.info().size_of_image as usize);
     crate::hooks::first_person(image.base());
     crate::hooks::aim_vignette(image.base());
+    // `WINMAC_EFFECTS_AT_SOURCE=1`: effects the player leaves out are left out by the title itself.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::effects_at_source::install(image.base()) };
     crate::hooks::title_settings(image.base());
+    // `WINMAC_PROBE_SPACING_FIX=1`: the light probes' finest spacing ends with the finest quality.
+    crate::probe_spacing::install(image.base(), image.info().size_of_image as usize);
     crate::gi_ultra::install(image.base(), image.info().size_of_image as usize);
+    // `WINMAC_CULL_AREA_FIX=1`: the far corners of the title's full-detail area in double precision.
+    // SAFETY: mapped title image, no title thread runs yet.
+    unsafe { crate::cull_area::install(image.base(), image.info().size_of_image as usize) };
+    // `WINMAC_FAR_SHADOW_CULL=<n>`: fewer small things in the sun's two farthest shadow maps.
+    // SAFETY: mapped title image, no title thread runs yet.
+    unsafe { crate::far_shadows::install(image.base(), image.info().size_of_image as usize) };
     crate::hooks::install_instance_list_guard(
         image.base(),
         image.info().size_of_image as usize,
@@ -875,9 +984,8 @@ pub fn run(
     winmac_loader::report_crashes();
     winmac_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     winmac_hle::runtime::use_console_timers();
-    if guard_lookup {
-        winmac_loader::probe_guard::watch();
-    }
+    // Watches only where the small lookup guard was placed.
+    winmac_loader::probe_guard::watch();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     let late = LateDlls {
@@ -909,12 +1017,29 @@ pub fn run(
     Ok(code)
 }
 
+/// The line for a package folder without its startup archive: the title then stops in its start-up with a bare
+/// breakpoint that names nothing. A folder without the manifest is a test program's: no line.
+#[cfg(windows)]
+fn missing_archive(path: &Path) -> Option<String> {
+    let folder = path.parent()?;
+    folder.join("MicrosoftGame.Config").is_file().then(|| {
+        format!(
+            "warning: startup archive {} is missing: the title will stop during its start-up. The archives must sit in the folder of the executable, {}.",
+            path.display(),
+            folder.display()
+        )
+    })
+}
+
 #[cfg(windows)]
 fn check_startup_archive(path: &Path) -> Result<()> {
     use std::io::Read;
 
-    // Another title has no such archive: nothing to check.
+    // Another title has no such archive: a note where the folder is a title's package, else nothing to check.
     if !path.exists() && nested_package(path).is_none() {
+        if let Some(note) = missing_archive(path) {
+            println!("{note}");
+        }
         return Ok(());
     }
     // Some copies keep each package in a folder of its own name
@@ -1308,6 +1433,17 @@ mod tests {
     }
 
     #[test]
+    fn a_package_without_its_startup_archive_is_noted() {
+        let dir = std::env::temp_dir().join(format!("winmac-noarchive-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("appdata0.rpf");
+        assert_eq!(super::missing_archive(&archive), None);
+        std::fs::write(dir.join("MicrosoftGame.Config"), b"<Game/>").unwrap();
+        assert!(super::missing_archive(&archive).unwrap().contains("appdata0.rpf is missing"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn loader_lock_is_reentrant_and_exclusive() {
         let lock = Arc::new(super::LoaderLock::default());
         assert_eq!(lock.hold(|| lock.hold(|| 7)), 7);
@@ -1366,7 +1502,8 @@ mod cpu_check_tests {
 }
 
 #[cfg(not(windows))]
-pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<u32> {
+pub fn run(exe: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<u32> {
+    launch_config(exe)?;
     anyhow::bail!("running titles requires Windows")
 }
 

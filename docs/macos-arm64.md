@@ -16,7 +16,7 @@ If you are on **macOS 27 or newer** and want WinMac's own runtime, GPU command t
 
 ## Quick start (guided setup)
 
-If you use `WinMac.app`, open **System → Native ARM64 Wine** for the guided checklist and one-click installer, then switch **Performance → Wine runtime** once installed.
+If you use `WinMac.app`, open **Setup → Native ARM64 Wine** for the guided checklist and one-click installer, then switch **Settings → Speed and memory → Wine runtime** once installed.
 
 From the command line, run the guided setup script from the top of the repository:
 
@@ -60,7 +60,7 @@ Whenever an Apple sign-in step is missing, the script stops with exact numbered 
 
 ## Playing and testing
 
-Launch with Native ARM64 Wine + ARM64EC + native Metal (MetalFX temporal or optional FSR 4 — `sh tools/macos/fsr4/install.sh` and `WinMac.app` **System → FSR 4 upscaler** automatically build `target/metal-arm64-fsr4` alongside the `x86_64` bridge):
+Launch with Native ARM64 Wine + ARM64EC + native Metal (MetalFX temporal or optional FSR 4 — `sh tools/macos/fsr4/install.sh` and `WinMac.app` **Setup → FSR 4 upscaler** automatically build `target/metal-arm64-fsr4` alongside the `x86_64` bridge):
 
 ```sh
 WINMAC_WINE_ARM64=1 tools/macos/repro-native.sh "/path/to/<title executable>.exe"
@@ -89,7 +89,12 @@ WINMAC_WINE_ARM64=1 tools/macos/test-wine.sh -p winmac-gpu --lib
 By default, WinMac stores its shader translation cache (`shaders/`), `early-pipelines.txt`, and Metal pipeline archive (`metal/`) under `%LOCALAPPDATA%\winmac\cache` inside `WINEPREFIX`. In addition, the Metal bridge buckets compiled IR and `MTLBinaryArchive` batches under `metal-cache-v2-f<gpu_family>-c<converter_id>` keyed on `WINMAC_MSC_LIB`'s file size and mtime (Rosetta defaults to CrossOver's `x86_64`-only copy while ARM64 defaults to `/usr/local/lib/libmetalirconverter.dylib`).
 
 - **Automatic APFS seeding (`setup-arm64.sh`):** When `setup-arm64.sh` initializes a fresh ARM64 prefix and finds an existing Rosetta cache under `target/wineprefix-play`, it automatically clones `shaders/`, `early-pipelines.txt`, and `metal/` via APFS copy-on-write (`cp -cR`, zero extra disk space; set `WINMAC_ARM64_SEED_CACHE=0` to skip). Re-running `setup-arm64.sh` leaves an already-populated ARM64 cache untouched and merges only new `early-pipelines.txt` lines from Rosetta.
-- **Prewarm ARM64 Metal archives from the seeded list:** run `WINMAC_WINE_ARM64=1 tools/macos/winmac.sh prebuild` (or **System → Prepare recent pipelines** in `WinMac.app`).
+- **Prewarm ARM64 Metal archives from the seeded list:** use the same rendering settings and cache as during play, then run:
+  ```sh
+  WINMAC_WINE_ARM64=1 WINMAC_PREWARM=recent \
+    tools/macos/repro-native.sh "/path/to/<title executable>.exe"
+  ```
+  This prepares matching recent pipelines and exits without starting the title. In `WinMac.app`, choose **Settings → Speed and memory → Prepare recent** for the same operation.
 - **Live sharing across Rosetta and ARM64:** point `WINMAC_CACHE_DIR` at a shared folder **outside the repository** (WinMac's asset policy rejects cache paths inside the checkout; `winmac.sh` automatically converts POSIX paths to Wine `Z:\...` paths for `winmac.exe`, and `metal-bridge.sh` reads `Z:\...` natively), and point both runtimes at the same universal (`x86_64`+`arm64`) `WINMAC_MSC_LIB` to share `MTLBinaryArchive` batches too:
   ```sh
   WINMAC_WINE_ARM64=1 \
@@ -141,6 +146,7 @@ When staging GPTK 4.0 beta 4 manually (preserving Apple code signatures with `di
 | `WINMAC_AUDIO_CUSHION_MS` | `20` under `WINMAC_WINE_ARM64=1` (set by `play-main-mac.sh`): a 20 ms reserve in front of CoreAudio for the title's output stream. `0` turns it off |
 | `LMISXH_AKMOCL_EFLAGS=0` | Auto-set for ARM64 Wine (required by FEX-darwin on upstream Wine 12) |
 | `FEX_MULTIBLOCK=1`, `FEX_DISKCACHE=1`, `FEX_DISABLEL2CACHE=1`, `FEX_DISKCACHEMAXFILESIZE=4294967296` | Auto-set for ARM64 Wine; disabling FEX's L2 cache prevents 2,048-page cap thrashing on large executables |
+| `FEX_HOSTFEATURES=disableafp` | Auto-set for ARM64 Wine on Apple family 9 (M3 and M4; measured on an M4 only): FEX does not use the chip's alternate floating-point mode, so it does not write `FPCR` at every call between the title and native code. The first start after the change translates the title's code again |
 | `WINMAC_CACHE_DIR` | Override `%LOCALAPPDATA%\winmac\cache` (must be outside the repository; `winmac.sh` normalizes POSIX paths to `Z:\...`) to share the arch-independent DXIL shader cache (and, with a matching fat `WINMAC_MSC_LIB`, the `metal-cache-v2-*` pipeline archive) across Rosetta and ARM64 prefixes |
 | `WINMAC_ARM64_SEED_CACHE=0` | Skip automatic APFS copy-on-write seeding of a fresh ARM64 prefix cache from `target/wineprefix-play` in `setup-arm64.sh` |
 
@@ -164,6 +170,7 @@ When staging GPTK 4.0 beta 4 manually (preserving Apple code signatures with `di
   - Applies the 5 `hadron/` macOS patches + 14 verified non-codegen `FEX-darwin` `local/` patches, initializes all required submodules (including `Source/Common/cpp-optparse`), and passes macOS-safe CMake tuning flags (`-DTUNE_ARCH=generic -DTUNE_CPU=none -DRANGES_NATIVE=OFF -DENABLE_JEMALLOC_GLIBC_ALLOC=OFF` + host page alignment) so fresh builds succeed cleanly on macOS.
   - `0001-macos-arm64-perf-codebuffer-readfile-diskcache.patch`: raises `SharedCodeBuffer` to 512 MiB initial / 1024 MiB max, short-circuits `BTCpu64NotifyReadFile` on non-executable ranges, and guards concurrent `DiskCache::Lookup` races.
   - `0002-fexcore-flush-avx-high-before-side-effects.patch`: flushes dirty `AVXHigh`/`DF`/`MM` lanes to `CPUState` before faulting instructions so `PAGE_READONLY` VEH fault-resume preserves upper 128-bit `YMM` lanes (`DiskCache::FormatVersion` `44 -> 4401`).
+  - `0003-fexcore-shorter-immediates-avx-high-stores-fpcr.patch`: immediates and displacements of up to 32 bits are no longer kept patchable in the disk cache (each took up to four instructions), an AVX high lane that `CPUState` already holds is not stored again, and `ExitFunctionEC` writes `FPCR` only when a bit changes (`DiskCache::FormatVersion` `4401 -> 4402`). Together with `FEX_HOSTFEATURES=disableafp`: about 12% fewer processor instructions, 7% fewer cycles and 15% less processor energy a frame. Four runs in turns, without and with: 30.1, 31.4, 30.6, 31.3 fps. The shorter immediates and displacements alone (limited to the title's own image, `disableafp` in every run) also saved about 12% of the instructions, but showed no clear change in cycles or frame rate. Measured on an M4 MacBook Air only (Apple family 9, 32 GB, no fan): 60-second benchmark drive, Series S, 1280x720 output at 44% render size, low settings, no ray tracing or frame generation, warm caches.
 - **`WINMAC_SUBRENDER_WORKERS` on ARM64EC:**
   - `apps/winmac/src/subrender.rs` patches x86-64 code/data tables and is `x86_64`-only. Under ARM64EC, WinMac keeps the title's 5 recording threads with async compute enabled (whereas Rosetta's `WINMAC_SUBRENDER_WORKERS=8` disables async compute), which is why ARM64 logs ~60% more GPU submits per 5 s than Rosetta for the same frames.
 - **Spatial audio steady retry on Wine 12 (`crates/winmac-hle/src/modules/audio/steady.rs`):**

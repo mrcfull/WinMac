@@ -117,13 +117,13 @@ static id<MTLRenderPipelineState> wire_overlay_pipeline(id<MTLFunction> first, i
 // the coverage (read bilinearly; 0 when it was drawn without the upscaler's jitter) and at (p + look + 0.5) * scale
 // in the scene depth, which has the jitter, and whose nearest of the 4 texels around hides the wire (reversed: k a factor, else an
 // absolute bias). Blending is in tone-mapped
-// (Reinhard, v / (1 + v)) space so sub-pixel edges against bright linear HDR sky stay smooth after the
+// (Reinhard, v / (knee + v)) space so sub-pixel edges against bright linear HDR sky stay smooth after the
 // title's tone mapping. The output is float, or RGB9E5 packed in R32Uint (MetalFX's).
 static const char *WIRE_RESOLVE_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
     "struct P { uint2 size; float gain; float k; packed_float3 color; uint reversed; float2 shift; float2 scale;\n"
-    "    depth2d<float, access::read> depth; float2 look; };\n"
+    "    depth2d<float, access::read> depth; float2 look; float dark; float knee; float edge; };\n"
     "static inline float covered(texture2d<half, access::read> cov, texture2d<float, access::read> wire,\n"
     "    constant P &a, uint2 p) {\n"
     "    float2 q = float2(p) + a.shift, f = fract(q);\n"
@@ -131,29 +131,34 @@ static const char *WIRE_RESOLVE_SOURCE =
     "    float c = 0.0f, near = 0.0f;\n"
     "    for (int i = 0; i < 4; i++) {\n"
     "        int2 o = int2(i & 1, i >> 1);\n"
-    "        float w = (o.x ? f.x : 1.0f - f.x) * (o.y ? f.y : 1.0f - f.y);\n"
+    "        float2 n = select(1.0f - f, f, o != 0);\n"
+    "        float w = n.x * n.y;\n"
     "        uint2 t = uint2(clamp(b + o, int2(0), int2(a.size) - 1));\n"
     "        float v = w > 0.0f ? float(cov.read(t).r) : 0.0f;\n"
     "        if (v > 0.0f) { c += w * v; near = max(near, wire.read(t).r); }\n"
     "    }\n"
     "    c = saturate(c * a.gain);\n"
     "    if (c <= 0.0f) return 0.0f;\n"
-    "    int2 base = int2(floor((float2(p) + a.look + 0.5f) * a.scale - 0.5f));\n"
+    "    float2 at = (float2(p) + a.look + 0.5f) * a.scale - 0.5f, part = fract(at);\n"
+    "    int2 base = int2(floor(at));\n"
     "    int2 hi = int2(int(a.depth.get_width()) - 1, int(a.depth.get_height()) - 1);\n"
-    "    float scene = a.reversed ? 0.0f : 1.0f;\n"
+    "    float scene = a.reversed ? 0.0f : 1.0f, seen = 0.0f;\n"
     "    for (int i = 0; i < 4; i++) {\n"
     "        float d = a.depth.read(uint2(clamp(base + int2(i & 1, i >> 1), int2(0), hi)));\n"
     "        scene = a.reversed ? max(scene, d) : min(scene, d);\n"
+    "        float2 n = select(1.0f - part, part, int2(i & 1, i >> 1) != 0);\n"
+    "        if (!(a.reversed ? near * a.k < d : 1.0f - near > d + a.k)) seen += n.x * n.y;\n"
     "    }\n"
+    "    if (a.edge > 0.0f) return c * seen;\n"
     "    return (a.reversed ? near * a.k < scene : 1.0f - near > scene + a.k) ? 0.0f : c;\n"
     "}\n"
-    "static inline float3 blend_wire(float3 v, float3 target, float c) {\n"
-    "    float3 d = min(v, target);\n"
+    "static inline float3 blend_wire(float3 v, float3 target, float dark, float knee, float c) {\n"
     "    float3 vt = max(v, float3(0.0f));\n"
-    "    float3 tv = vt / (1.0f + vt);\n"
-    "    float3 td = max(d, float3(0.0f)) / (1.0f + max(d, float3(0.0f)));\n"
+    "    float3 d = min(v, dark > 0.0f ? min(target, vt * dark) : target);\n"
+    "    float3 tv = vt / (knee + vt);\n"
+    "    float3 td = max(d, float3(0.0f)) / (knee + max(d, float3(0.0f)));\n"
     "    float3 tm = mix(tv, min(tv, td), c);\n"
-    "    return min(v, tm / max(1.0f - tm, 1e-4f));\n"
+    "    return min(v, knee * tm / max(1.0f - tm, 1e-4f));\n"
     "}\n"
     "static inline float3 unpack_rgb9e5(uint v) {\n"
     "    float s = exp2(float(int(v >> 27u)) - 24.0f);\n"
@@ -179,7 +184,7 @@ static const char *WIRE_RESOLVE_SOURCE =
     "    float c = covered(cov, wire, a, p);\n"
     "    if (c <= 0.0f) return;\n"
     "    float4 v = dst.read(p);\n"
-    "    v.rgb = blend_wire(v.rgb, float3(a.color), c);\n"
+    "    v.rgb = blend_wire(v.rgb, float3(a.color), a.dark, a.knee, c);\n"
     "    dst.write(v, p);\n"
     "}\n"
     "kernel void wire_resolve_rgb9e5(texture2d<half, access::read> cov [[texture(0)]],\n"
@@ -190,7 +195,7 @@ static const char *WIRE_RESOLVE_SOURCE =
     "    float c = covered(cov, wire, a, p);\n"
     "    if (c <= 0.0f) return;\n"
     "    float3 v = unpack_rgb9e5(dst.read(p).r);\n"
-    "    v = blend_wire(v, float3(a.color), c);\n"
+    "    v = blend_wire(v, float3(a.color), a.dark, a.knee, c);\n"
     "    dst.write(uint4(pack_rgb9e5(v), 0u, 0u, 0u), p);\n"
     "}\n"
     // K_RAIN_RESOLVE: the layer of the raindrops (rain_layer.rs; colour to add, and in the alpha how much of the picture
@@ -236,7 +241,7 @@ static const char *WIRE_RESOLVE_SOURCE =
     "    dst.write(uint4(pack_rgb9e5(rain_over(unpack_rgb9e5(dst.read(p).r), l, a.look)), 0u, 0u, 0u), p);\n"
     "}\n";
 
-struct wire_resolve_params { uint32_t size[2]; float gain, k; float color[3]; uint32_t reversed; float shift[2], scale[2]; u64 depth; float look[2]; };
+struct wire_resolve_params { uint32_t size[2]; float gain, k; float color[3]; uint32_t reversed; float shift[2], scale[2]; u64 depth; float look[2]; float dark, knee, edge; };
 
 // From K_WIRE_RESOLVE's operands `o`: coverage, wire depth and output textures, width | height << 32,
 // gain | k, red | green, blue | reversed, shift, scale (float bits), the scene depth's resource id, look.
@@ -248,6 +253,32 @@ static struct wire_resolve_params wire_resolve_args(const u64 *o)
     memcpy(wp.color, &o[5], 16);
     memcpy(wp.shift, &o[7], 16);
     memcpy(wp.look, &o[10], 8);
+    // `WINMAC_WIRE_OVERLAY_DARK=<0..1>` (0.2): a wire is at most this part as bright as what is behind it. The wire colour alone is
+    // no darker than a sky at dawn or by night, and the wires were gone there. 0: the wire colour alone, as before.
+    static float dark = -1.0f;
+    if (dark < 0.0f) {
+        const char *e = getenv("WINMAC_WIRE_OVERLAY_DARK");
+        float v = e && e[0] ? strtof(e, NULL) : 0.2f;
+        dark = v >= 0.0f && v <= 1.0f ? v : 0.2f;
+    }
+    wp.dark = dark;
+    // `WINMAC_WIRE_OVERLAY_KNEE=<0.05..64>` (1; the launcher: 4), HDR only: v / (knee + v) is the curve a wire is
+    // blended in. HDR shows a bright sky far brighter than 1, so with 1 a wire thinner than a pixel came out much too dark.
+    static float knee = -1.0f;
+    if (knee < 0.0f) {
+        const char *e = getenv("WINMAC_WIRE_OVERLAY_KNEE");
+        float v = e && e[0] ? strtof(e, NULL) : 1.0f;
+        knee = v >= 0.05f && v <= 64.0f ? v : 1.0f;
+    }
+    wp.knee = hdr_headroom() > 0.0 ? knee : 1.0f;
+    // `WINMAC_WIRE_OVERLAY_EDGE=1` (0; the launcher: 1): beside a leaf or a trunk a wire is hidden by the part
+    // of the 4 depth pixels around that are in front of it, not in full by any one of them, which left gaps there.
+    static int edge = -1;
+    if (edge < 0) {
+        const char *e = getenv("WINMAC_WIRE_OVERLAY_EDGE");
+        edge = e && e[0] && strcmp(e, "0");
+    }
+    wp.edge = edge ? 1.0f : 0.0f;
     return wp;
 }
 

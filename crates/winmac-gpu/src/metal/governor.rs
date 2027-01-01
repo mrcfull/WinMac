@@ -195,6 +195,12 @@ pub(crate) fn over() -> u64 {
     figures().map_or(0, |f| f.over(GROWN.load(Relaxed)))
 }
 
+/// Soft margin between the governor's target and its hard working-set
+/// budget (`budget - target`), in bytes.
+pub(crate) fn soft_margin() -> u64 {
+    figures().map_or(0, |f| f.budget.saturating_sub(f.target()))
+}
+
 /// A texture of `bytes` is made in the texture heaps: counted with the
 /// use until the next look, and past the target the eviction pass is asked
 /// for at the next frame.

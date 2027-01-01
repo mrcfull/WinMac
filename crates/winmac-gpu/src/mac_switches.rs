@@ -38,6 +38,25 @@ pub(crate) fn rain_layer() -> bool {
     })
 }
 
+/// `WINMAC_GLASS_SMOOTH=<1..50>` (off unless set above 1): how many times as much the neighbouring rays count where the
+/// title makes its half size reflections on glass full size. The title takes nearly only the nearest ray and keeps what
+/// it has for half a second, so on glass that moves one frame's noise stays as blocks. Part of the translation of one
+/// compute program (`crate::shader_cache`).
+pub(crate) fn glass_smooth() -> Option<f32> {
+    static TIMES: OnceLock<Option<f32>> = OnceLock::new();
+    *TIMES.get_or_init(|| {
+        let times = smooth_times(std::env::var("WINMAC_GLASS_SMOOTH").ok().as_deref());
+        if let Some(times) = times {
+            tracing::info!(times, "WINMAC_GLASS_SMOOTH: neighbouring rays count more in the reflections on glass");
+        }
+        times
+    })
+}
+
+fn smooth_times(value: Option<&str>) -> Option<f32> {
+    value?.trim().parse::<f32>().ok().filter(|&v| v > 1.0 && v <= 50.0)
+}
+
 /// Which lanes stay out of the lock loop of a 64-bit image atomic
 /// (`winmac_shader::emit::Options::atomic_lock_helpers` and
 /// `atomic_lock_keys`; they act only where atomic locks are on): by default
@@ -188,6 +207,22 @@ pub(crate) fn lds_rounds() -> bool {
     })
 }
 
+/// Whether the group barriers that order the LDS of a compute group of one
+/// console wave stand at as few places as keep what the program computes
+/// (`winmac_shader::emit::lower::lds_waits`,
+/// `winmac_shader::emit::Options::lds_waits`): only with
+/// `WINMAC_LDS_WAITS=1`.
+pub(crate) fn lds_waits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_LDS_WAITS").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_LDS_WAITS=1: programs that count in group memory wait for all their threads at fewer places");
+        }
+        on
+    })
+}
+
 /// Whether a wave64 compute program of more than 32 threads that
 /// loads a UAV after a UAV store with no group barrier between gets group
 /// barriers where every lane of the group runs together
@@ -264,6 +299,20 @@ pub(crate) fn exec_ballot() -> bool {
     })
 }
 
+/// Whether, in compute programs of 32-lane waves, a first-lane read where the program has turned lanes off
+/// without a branch reads the first lane still on (`winmac_shader::emit::Options::first_active`): only with
+/// `WINMAC_FIRST_ACTIVE_LANE=1`. A correction, not a speed-up; it changes translations.
+pub(crate) fn first_active() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_FIRST_ACTIVE_LANE").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_FIRST_ACTIVE_LANE=1: a first-lane read under a narrowed EXEC reads EXEC's first lane");
+        }
+        on
+    })
+}
+
 /// Whether the console's flush of 32-bit denormals is left out where the
 /// value cannot be one (`winmac_shader::emit::Options::fast_flush`): the
 /// result of a minimum, maximum or median, after an output modifier, a
@@ -332,6 +381,23 @@ pub(crate) fn dxil_fast_math() -> bool {
     })
 }
 
+/// Whether opt-in bit-exact Apple GPU (family 7–10) DAZ/FTZ float lowering,
+/// exponent-interval tracking, and `f32` guarded writes are enabled
+/// (`winmac_shader::emit::Options::agx_fast_valu`, `WINMAC_AGX_FAST_VALU=1`).
+/// Off by default.
+pub(crate) fn agx_fast_valu() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_AGX_FAST_VALU").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "WINMAC_AGX_FAST_VALU=1: bit-exact Apple GPU DAZ float lowering, exponent-interval tracking, and f32 guarded writes"
+            );
+        }
+        on
+    })
+}
+
 /// Whether exact shorter f16 roundings apply
 /// (`winmac_shader::emit::Options::f16_lean`, `lower::f16_lean`): only with
 /// `WINMAC_F16_LEAN=1`. Produces the same bits as the default exact forms.
@@ -342,6 +408,22 @@ pub(crate) fn f16_lean() -> bool {
         if on {
             tracing::info!(
                 "WINMAC_F16_LEAN=1: f16 narrowing by f32 addition, fused f16 multiply-adds through a round-to-odd sum"
+            );
+        }
+        on
+    })
+}
+
+/// Whether a built-in fractional constant in a 16-bit source of `v_pack_b32_f16` and `v_fma_mix*` is the 16-bit
+/// number (`winmac_shader::emit::Options::f16_const`): only with `WINMAC_F16_CONST=1`. A correction that changes the
+/// picture where a program has such a constant, and the picture was tuned without it.
+pub(crate) fn f16_const() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_F16_CONST").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "WINMAC_F16_CONST=1: built-in constants of 16-bit sources are 16-bit numbers in v_pack_b32_f16 and v_fma_mix too"
             );
         }
         on
@@ -541,6 +623,20 @@ pub(crate) fn typed_gap() -> bool {
     *ON.get_or_init(|| crate::switch::on("WINMAC_METAL_TYPED") && crate::switch::on("WINMAC_METAL_TYPED_FOLD"))
 }
 
+/// Whether the far lamps' programs read the shapes of their light from an array of cubes, as the title binds it, and
+/// not from a plain 2D array (`winmac_shader::emit::Options::cube_arrays`): only with `WINMAC_CUBE_ARRAYS=1`. Off until
+/// the picture with it has been compared.
+pub(crate) fn cube_arrays() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_CUBE_ARRAYS").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_CUBE_ARRAYS=1: the far lamps' programs read their light shapes as an array of cubes");
+        }
+        on
+    })
+}
+
 /// Whether a size query on a writable image asks for level 0 in every
 /// program (`winmac_shader::emit::Options::uav_size_level0`): only with
 /// `WINMAC_UAV_SIZE_LEVEL0=1`. D3DMetal answers the undefined level DXC
@@ -583,6 +679,51 @@ fn uav_size_rule() -> &'static (bool, Vec<String>) {
 pub(crate) fn halves_order_for(container: &[u8]) -> bool {
     let (all, only) = order_rule("WINMAC_HALVES_ORDER");
     all || (!only.is_empty() && only.contains(&blake3::hash(container).to_hex()[..16].to_owned()))
+}
+
+/// The 27 programs `WINMAC_HALVES_LOCAL_FOR=known` names: 3.4 to 2.0 ms of GPU time a frame on an M5 (Apple family 10),
+/// standing. Two that made shadows of trees flicker in sunlight are not among them.
+const HALVES_APART: [&str; 27] = [
+    "0a5d4f9047b3dce4", "0c028454b58543f0", "11eeb27c2d15980d", "136986812880cead", "17af15c4015cb4b6",
+    "191ecaed66eea3b1", "2809db6c31de483d", "2cc4c197ee29e291", "2cfa4a6ad9ef005a", "2da4beb386509b77",
+    "2f03a2df10503cef", "31d703207b51549a", "51e19585b4753814", "55679a0547649d0b", "5c6224a6bc3a4066",
+    "65de113e23fa4fdd", "7168dd781ca7efb9", "71883e40620a567a", "7b2c3c1db2298f44", "804b342cb4b9d1e9",
+    "a53a7977fe762268", "ab5455fc6abb804f", "b7953a05b189dfc1", "bad01f53f53248e5", "c4183d3cbee28e8e",
+    "d3e5b737ea7cc150", "fdd56d97a806bcca",
+];
+
+/// Whether the wave64 program in `container` runs with each 32-lane half as a wave of its own
+/// (`WINMAC_HALVES_LOCAL_FOR=<16-hex hash>[,<hash>...]`, `known` for [`HALVES_APART`], `1` for every
+/// program), without the hand-overs that keep the halves in step. Less exact: a read across the halves
+/// sees only its own half then, which is not what the console computes. Off unless set.
+pub(crate) fn halves_local_for(container: &[u8]) -> bool {
+    static RULE: OnceLock<(bool, Vec<String>)> = OnceLock::new();
+    let (all, only) = RULE.get_or_init(|| {
+        let raw = std::env::var("WINMAC_HALVES_LOCAL_FOR").unwrap_or_default();
+        let raw = if raw.trim() == "known" { HALVES_APART.join(",") } else { raw };
+        let rule = uav_size(Some(&raw));
+        if rule.0 {
+            tracing::info!("WINMAC_HALVES_LOCAL_FOR=1: every wave64 program runs its halves apart");
+        } else if !rule.1.is_empty() {
+            tracing::info!(count = rule.1.len(), programs = ?rule.1, "WINMAC_HALVES_LOCAL_FOR: these programs run their halves apart");
+        } else if !matches!(raw.trim(), "" | "0") {
+            tracing::warn!(value = %raw, "WINMAC_HALVES_LOCAL_FOR: not `1` or a comma list of 16-hex shader hashes; off");
+        }
+        rule
+    });
+    *all || (!only.is_empty() && only.contains(&blake3::hash(container).to_hex()[..16].to_owned()))
+}
+
+/// `options` with nothing that keeps the halves of a wave64 program in step ([`halves_local_for`]).
+pub(crate) fn halves_apart(options: winmac_shader::emit::Options) -> winmac_shader::emit::Options {
+    winmac_shader::emit::Options {
+        halves_exchange: false,
+        halves_walk: false,
+        halves_whole_wave: false,
+        halves_group_skip: false,
+        halves_fast_first: false,
+        ..options
+    }
 }
 
 fn order_rule(name: &'static str) -> (bool, Vec<String>) {
@@ -826,6 +967,20 @@ pub(crate) fn ray_queries() -> bool {
     *all || !only.is_empty()
 }
 
+/// With [`ray_queries`]: whether each lane of a query reads its own candidate and hit, and nothing of the title's
+/// structure (`winmac_shader::emit::Options::ray_own_lanes`, `emit::queries::own_lanes`): only with
+/// `WINMAC_RAY_OWN_LANES=1`.
+pub(crate) fn ray_own_lanes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_RAY_OWN_LANES").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_RAY_OWN_LANES=1: each lane of a ray query reads its own candidate and hit");
+        }
+        on
+    })
+}
+
 /// [`ray_queries`] for the program in `container`. A program `WINMAC_SHADER_REPLACE` names takes its
 /// replacement, which fits the translation that walks, not the one that traces: it is not one.
 pub(crate) fn ray_queries_for(container: &[u8]) -> bool {
@@ -885,9 +1040,8 @@ pub(crate) fn bvh_miss() -> bool {
 
 /// The BVH node test by node kind
 /// (`winmac_shader::emit::Options::bvh_branch`): `WINMAC_BVH_BRANCH=1`,
-/// each of the box and triangle tests in a branch on the node's kind
-/// (measured elsewhere: ray-tracing shaders went from 1.41 to 1.23 ms a
-/// frame); `=2`, that with a box node's bounds decoded on a branch per
+/// each of the box and triangle tests in a branch on the node's kind;
+/// `=2`, that with a box node's bounds decoded on a branch per
 /// layout. Mode 3 adds compact handling of parallel rays.
 /// Mode 4 also branches before loading a box tail across a page.
 /// Off (0) by default: both tests on every lane, as before.
@@ -1045,6 +1199,12 @@ pub(crate) fn metal_rt_top_refit() -> u32 {
     })
 }
 
+/// mac, `WINMAC_METAL_RT_TOP_REFIT_NEW` (0 = off): rebuild a refitted top level once this many new instances have piled up.
+pub(crate) fn metal_rt_top_refit_new() -> u32 {
+    static ON: OnceLock<u32> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WINMAC_METAL_RT_TOP_REFIT_NEW").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
 /// mac, `WINMAC_METAL_RT_FAST_TRACE` (0 unless set; needs [`metal_rt`]; not measured on any Apple family yet):
 /// which structures are built for faster ray traversal (`MTLAccelerationStructureUsagePreferFastIntersection`)
 /// at the cost of slower builds. `1`: every top level. `2`: also the bottom levels the title asks to trace fast
@@ -1058,6 +1218,23 @@ pub(crate) fn metal_rt_fast_trace() -> u8 {
             tracing::info!("WINMAC_METAL_RT_FAST_TRACE={on}: ray structures built for fast traversal (1 top levels, 2 static bottom levels too)");
         } else if asked != 0 {
             tracing::warn!("WINMAC_METAL_RT_FAST_TRACE is ignored: it needs WINMAC_METAL_RT=1");
+        }
+        on
+    })
+}
+
+/// mac, `WINMAC_METAL_RT_FAST_BUILD` (0 unless set; needs [`metal_rt`]): bottom levels are built with
+/// `MTLAccelerationStructureUsagePreferFastBuild`, whatever the title asks. `1`: those it never updates. `2`: also those it
+/// updates. Tried with made-up triangles on Apple family 10 (M5 Pro) only.
+pub(crate) fn metal_rt_fast_build() -> u8 {
+    static ON: OnceLock<u8> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("WINMAC_METAL_RT_FAST_BUILD").ok().and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(0);
+        let on = if metal_rt() { asked.min(2) } else { 0 };
+        if on != 0 {
+            tracing::info!("WINMAC_METAL_RT_FAST_BUILD={on}: bottom levels are built fast (1 those never updated, 2 all)");
+        } else if asked != 0 {
+            tracing::warn!("WINMAC_METAL_RT_FAST_BUILD is ignored: it needs WINMAC_METAL_RT=1");
         }
         on
     })
@@ -1089,6 +1266,31 @@ pub(crate) fn metal_rt_compact() -> bool {
 pub(crate) fn metal_rt_ordered() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     metal_rt_and(&ON, "WINMAC_METAL_RT_ORDERED", "a top level's contributions and instance array are written on the list beside its build")
+}
+
+/// mac, `WINMAC_METAL_RT_SKIP_STATIC_TLAS=1` (off unless set; needs [`metal_rt`]): skips
+/// rebuilding a top-level acceleration structure when its usage, instance descriptions,
+/// resolved bottom-level handles/epochs, and positions-pool offsets are identical to the
+/// structure already standing at its destination. Ignored when `WINMAC_METAL_RT_VIEW=1`.
+pub(crate) fn metal_rt_skip_static_tlas() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    metal_rt_and(
+        &ON,
+        "WINMAC_METAL_RT_SKIP_STATIC_TLAS",
+        "a top-level build whose instances and referenced bottom levels are unchanged reuses its standing structure",
+    )
+}
+
+/// mac, `WINMAC_METAL_RT_COALESCE_CALLS=1` (off unless set; needs [`metal_rt`]): coalesces
+/// consecutive ray-structure build or rehydrate calls on a command list into one batch
+/// before the next GPU command, sync, wait, copy, or close.
+pub(crate) fn metal_rt_coalesce_calls() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    metal_rt_and(
+        &ON,
+        "WINMAC_METAL_RT_COALESCE_CALLS",
+        "consecutive ray-structure build or rehydrate calls on a command list are coalesced into one batch",
+    )
 }
 
 /// mac, `WINMAC_METAL_RT_VIEW=1` (off unless set; needs [`metal_rt`]): a map traced
@@ -1174,9 +1376,7 @@ pub(crate) fn cross_page_reads() -> bool {
 /// Whether the dwords of one console load are read four a call
 /// (`winmac_shader::emit::Options::wide_loads`): bit 64 of
 /// `WINMAC_SHADER_OPT` (a number, decimal or `0x` hex; its other bits are
-/// not read here). Off by default. Measured: 19
-/// to 29 ms less GPU time of about 150 in a recorded frame on the same Wine
-/// and D3DMetal route.
+/// not read here). Off by default.
 pub(crate) fn wide_loads() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -1225,7 +1425,40 @@ pub(crate) fn shader_clean() -> u32 {
     *PASSES.get_or_init(|| {
         let on = std::env::var("WINMAC_SHADER_CLEAN").ok();
         let passes = std::env::var("WINMAC_SHADER_CLEAN_PASSES").ok();
-        let passes = shader_clean_passes(on.as_deref(), passes.as_deref());
+        let mut passes = shader_clean_passes(on.as_deref(), passes.as_deref());
+        // `WINMAC_OWN_LIGHTS=1` (off unless set): in the ray-traced lighting each lane walks the lights its own mask
+        // holds, in the same order, instead of every light any lane of the wave has. Exact. `2`: also in the loops
+        // that add every light of the wave to every lane, which counts on the title's masks being right.
+        match std::env::var("WINMAC_OWN_LIGHTS").as_deref().map(str::trim) {
+            Ok("1") => passes |= winmac_shader::emit::clean::OWN_LIGHTS,
+            Ok("2") => passes |= winmac_shader::emit::clean::OWN_LIGHTS | winmac_shader::emit::clean::OWN_LIGHTS_ALL,
+            _ => {}
+        }
+        // `WINMAC_SHADER_BITS=1` (off unless set): integers whose bits nothing reads are not worked out, and checks that
+        // always come out the same go. Exact.
+        if std::env::var("WINMAC_SHADER_BITS").is_ok_and(|v| v.trim() == "1") {
+            passes |= winmac_shader::emit::clean::BITS;
+        }
+        // `WINMAC_CUBE_DIRECT=1` (off unless set): a cube lookup is given the direction the program worked its face and
+        // coordinates out of, not one worked back out of those.
+        if std::env::var("WINMAC_CUBE_DIRECT").is_ok_and(|v| v.trim() == "1") {
+            passes |= winmac_shader::emit::clean::CUBE_DIRECT;
+        }
+        // `WINMAC_TYPED_ONE=1` (off unless set): a typed buffer is read and written through its float view alone,
+        // with no branch on its format's kind. For GPUs whose format alone decides what the registers hold.
+        if std::env::var("WINMAC_TYPED_ONE").is_ok_and(|v| v.trim() == "1") {
+            passes |= winmac_shader::emit::clean::TYPED_ONE;
+        }
+        // `WINMAC_SLOT_NULLS=1` (off unless set; needs `WINMAC_METAL_BOUNDS=0`): a raw or structured shader view at a
+        // computed heap index is read without asking whether the slot holds a buffer view: if not, the slot has the null
+        // view's address (a ray-tracing structure's has its header's). Unordered views are still asked for.
+        if std::env::var("WINMAC_SLOT_NULLS").is_ok_and(|v| v.trim() == "1") {
+            if std::env::var("WINMAC_METAL_BOUNDS").is_ok_and(|v| v.trim() == "0") {
+                passes |= winmac_shader::emit::clean::SLOT_NULLS;
+            } else {
+                tracing::warn!("WINMAC_SLOT_NULLS=1 needs WINMAC_METAL_BOUNDS=0: left off");
+            }
+        }
         if passes != 0 {
             tracing::info!(passes, "WINMAC_SHADER_CLEAN=1: translated modules get the clean-up passes");
         }
@@ -1244,8 +1477,12 @@ fn shader_clean_passes(on: Option<&str>, passes: Option<&str>) -> u32 {
         Some(hex) => u32::from_str_radix(hex, 16).ok(),
         None => v.parse().ok(),
     });
-    mask.map_or(all, |m: u32| m & all)
+    mask.map_or(all, |m: u32| m & (all | TABLE_READS))
 }
+
+/// The clean-up pass that is not among [`winmac_shader::emit::clean::ALL`] and runs only when named: one read for one
+/// place of the host's own tables wherever an earlier one reaches (`winmac-shader`'s `emit/bitcode/opt.rs`, `TABLES`).
+const TABLE_READS: u32 = 32;
 
 #[cfg(test)]
 mod shader_clean_tests {
@@ -1261,7 +1498,10 @@ mod shader_clean_tests {
         assert_eq!(shader_clean_passes(Some("1"), Some("lots")), all);
         assert_eq!(shader_clean_passes(Some("1"), Some("6")), 6);
         assert_eq!(shader_clean_passes(Some("1"), Some("0x1")), 1);
-        assert_eq!(shader_clean_passes(Some("1"), Some("0xffff")), all);
+        // Every pass there is, with the one that runs only when named.
+        assert_eq!(all & super::TABLE_READS, 0);
+        assert_eq!(shader_clean_passes(Some("1"), Some("0xffff")), all | super::TABLE_READS);
+        assert_eq!(shader_clean_passes(Some("1"), Some("63")), 63);
         assert_eq!(shader_clean_passes(Some("1"), Some("0")), 0);
     }
 }
@@ -2245,6 +2485,37 @@ fn setting(value: Option<&str>, default: bool) -> bool {
     }
 }
 
+/// The least anisotropy of the title's anisotropic samplers on native Metal
+/// (`WINMAC_METAL_ANISOTROPY=2..16`, 16 for more): roads, floors and walls stay
+/// sharper at low angles. Unset, or anything else, 1: the title's own.
+pub(crate) fn metal_anisotropy() -> u32 {
+    static LEAST: OnceLock<u32> = OnceLock::new();
+    *LEAST.get_or_init(|| {
+        let least = least_anisotropy(std::env::var("WINMAC_METAL_ANISOTROPY").ok().as_deref());
+        if least > 1 {
+            tracing::info!("WINMAC_METAL_ANISOTROPY: the title's anisotropic samplers filter at {least}x at least");
+        }
+        least
+    })
+}
+
+fn least_anisotropy(value: Option<&str>) -> u32 {
+    value.and_then(|v| v.trim().parse().ok()).filter(|n| *n >= 2).map_or(1, |n: u32| n.min(16))
+}
+
+/// The anisotropy Metal's sampler gets for one of `D3D12_FILTER` `filter` that
+/// the title gives `own`, raised to `least`. Only a sampler that filters
+/// anisotropically already, by more than one sample: one with a single sample
+/// stands for a point sampler. Comparisons, minima and maxima read depth, not
+/// surfaces, and stay as they are.
+pub(crate) fn anisotropy(filter: u32, own: u32, least: u32) -> u64 {
+    if filter & 0x40 == 0 {
+        return 1;
+    }
+    let own = own.clamp(1, 16);
+    u64::from(if filter & 0x180 == 0 && own > 1 { own.max(least) } else { own })
+}
+
 /// mac: why `WINMAC_AB` (`crate::ab`) cannot flip switch `name` in this
 /// run (side B's `value`, if given), asked at the first present: a side
 /// the switch's own rules refuse would measure nothing, or a picture the
@@ -2325,6 +2596,33 @@ pub(crate) mod tests {
         heap_sync_threads, key, overlapping_rule, quick, setting, spans_rule, texture_workers,
         uav_size, whole_wave_lds, writers,
     };
+
+    /// A program with its halves apart has a translation of its own; the others keep theirs.
+    #[test]
+    fn halves_apart_have_a_key_of_their_own() {
+        let on = winmac_shader::emit::Options {
+            halves_local: true,
+            halves_exchange: true,
+            halves_walk: true,
+            halves_whole_wave: true,
+            halves_group_skip: true,
+            halves_fast_first: true,
+            ..Default::default()
+        };
+        let apart = super::halves_apart(on);
+        assert!(apart.halves_local && !apart.halves_exchange && !apart.halves_walk && !apart.halves_whole_wave);
+        assert_ne!(crate::shader_cache::translation_build(on), crate::shader_cache::translation_build(apart));
+        assert_eq!(uav_size(Some(&super::HALVES_APART.join(","))).1.len(), 27);
+    }
+
+    #[test]
+    fn glass_is_only_ever_made_smoother() {
+        let times = super::smooth_times;
+        assert_eq!((times(Some("5")), times(Some(" 1.5 ")), times(Some("50"))), (Some(5.0), Some(1.5), Some(50.0)));
+        for own in [None, Some(""), Some("0"), Some("1"), Some("51"), Some("nan"), Some("inf"), Some("on")] {
+            assert_eq!(times(own), None, "{own:?}");
+        }
+    }
 
     #[test]
     fn a_positions_pool_needs_structures_and_a_size_a_dword_can_address() {
@@ -2770,6 +3068,40 @@ pub(crate) mod tests {
         three.update(b"atomic lock helpers");
         three.update(b"atomic lock keys");
         assert_eq!(of(&build, 7), *three.finalize().as_bytes());
+    }
+}
+
+#[cfg(test)]
+mod anisotropy_tests {
+    use super::{anisotropy, least_anisotropy};
+
+    #[test]
+    fn the_switch_takes_2_to_16() {
+        for (value, least) in [(None, 1), (Some(""), 1), (Some("0"), 1), (Some("1"), 1), (Some("-4"), 1), (Some("on"), 1)] {
+            assert_eq!(least_anisotropy(value), least, "{value:?}");
+        }
+        for (value, least) in [("2", 2), (" 8 ", 8), ("16", 16), ("64", 16)] {
+            assert_eq!(least_anisotropy(Some(value)), least, "{value}");
+        }
+    }
+
+    /// Unset, every sampler is as before: the title's own number where it
+    /// filters anisotropically, else 1.
+    #[test]
+    fn without_the_switch_samplers_are_the_titles() {
+        for own in 0..20 {
+            assert_eq!(anisotropy(0x55, own, 1), u64::from(own.clamp(1, 16)));
+            assert_eq!(anisotropy(0x15, own, 1), 1);
+        }
+    }
+
+    #[test]
+    fn only_the_titles_anisotropic_samplers_are_raised() {
+        assert_eq!([0x54, 0x55].map(|f| anisotropy(f, 4, 16)), [16, 16], "point and linear mips");
+        assert_eq!(anisotropy(0x55, 16, 8), 16, "never lowered");
+        assert_eq!(anisotropy(0x55, 1, 16), 1, "one sample: a point sampler");
+        assert_eq!([0x00, 0x14, 0x15].map(|f| anisotropy(f, 8, 16)), [1, 1, 1], "point, bilinear, trilinear");
+        assert_eq!([0xD5, 0x155, 0x1D5].map(|f| anisotropy(f, 4, 16)), [4, 4, 4], "comparison, minimum, maximum");
     }
 }
 

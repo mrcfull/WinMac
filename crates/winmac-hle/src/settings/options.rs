@@ -7,6 +7,7 @@
 //! `WINMAC_MOUSE_SENS`). None of them is a setting of the title's.
 
 use winmac_gpu::dualsense::Control as Feedback;
+use winmac_gpu::hdr::Tune;
 
 /// What an option sets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +41,8 @@ pub enum Target {
     ScreenEffect(ScreenEffect),
     /// Title motion blur settings (`frame_settings_mgr_apply` / `needs_update`).
     MotionBlur(MotionBlur),
+    /// HDR10 output, and the title's HDR10 picture on this screen while it is on (`winmac_gpu::hdr::ask`).
+    Hdr(Tune),
     /// One of the mouse controls (`crate::modules::gameinput`, its
     /// `controls`; the Controls page).
     Control(Control),
@@ -114,6 +117,8 @@ pub enum When {
 pub enum Page {
     /// The native Metal backend's picture options.
     Picture,
+    /// HDR10 output and how it is fitted to the screen.
+    Hdr,
     /// The mouse.
     Controls,
     DualSense,
@@ -322,6 +327,113 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
     },
     Setting {
+        key: "hdr",
+        page: Page::Hdr,
+        label: "HDR",
+        about: "Brighter lights and sky on a screen with HDR. A game started without HDR gets it at its next start.",
+        target: Target::Hdr(Tune::Output),
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "hdr_paper_white",
+        page: Page::Hdr,
+        label: "HDR brightness",
+        about: "How bright plain white is in the picture, in nits. More is brighter. Default: as the game's own Paper White says.",
+        target: Target::Hdr(Tune::PaperWhite),
+        choices: &[
+            c("150", 150.0), c("200", 200.0), c("250", 250.0), c("300", 300.0), c("350", 350.0), c("400", 400.0),
+            c("450", 450.0), c("500", 500.0),
+        ],
+        when: When::Now,
+    },
+    Setting {
+        key: "hdr_shadows",
+        page: Page::Hdr,
+        label: "HDR dark areas",
+        about: "Makes dark streets, rooms and nights easier to see. Lamps, signs and the sky stay as they are. 4 looks flat.",
+        target: Target::Hdr(Tune::Shadows),
+        choices: &[c("off", 0.0), c("0.5", 0.5), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("3", 3.0), c("4", 4.0)],
+        when: When::Now,
+    },
+    Setting {
+        key: "hdr_black",
+        page: Page::Hdr,
+        label: "HDR black level",
+        about: "The darkest your screen can show, in nits. Raise it if dark places are one black patch.",
+        target: Target::Hdr(Tune::Black),
+        choices: &[c("off", 0.0), c("0.02", 0.02), c("0.05", 0.05), c("0.1", 0.1), c("0.2", 0.2)],
+        when: When::Now,
+    },
+    Setting {
+        key: "hdr_hud",
+        page: Page::Hdr,
+        label: "HDR HUD brightness",
+        about: "How bright the white of the HUD is, in nits. It can only be made darker than the title draws it.",
+        target: Target::Hdr(Tune::Hud),
+        choices: &[c("off", 0.0), c("100", 100.0), c("150", 150.0), c("200", 200.0), c("250", 250.0)],
+        when: When::Now,
+    },
+    Setting {
+        key: "hdr_saturation",
+        page: Page::Hdr,
+        label: "HDR saturation",
+        about: "How strong colours are, against the title's own.",
+        target: Target::Hdr(Tune::Saturation),
+        choices: &[
+            c("80%", 80.0), c("90%", 90.0), c("100%", 100.0), c("110%", 110.0), c("120%", 120.0),
+        ],
+        when: When::Now,
+    },
+    Setting {
+        key: "hdr_tone_map",
+        page: Page::Hdr,
+        label: "HDR tone mapper",
+        about: "Fits bright parts smoothly into what the screen can show, so clouds keep their detail. Off: the title's own.",
+        target: Target::Hdr(Tune::ToneMap),
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "hdr_cap",
+        page: Page::Hdr,
+        label: "HDR highlight cap",
+        about: "Nothing goes brighter than the screen can show at this moment. It follows the screen's brightness.",
+        target: Target::Hdr(Tune::Cap),
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "hdr_peak",
+        page: Page::Hdr,
+        label: "HDR peak",
+        about: "The brightest your screen can show, in nits. Default: what macOS says.",
+        target: Target::Hdr(Tune::Peak),
+        choices: &[
+            c("300", 300.0), c("400", 400.0), c("500", 500.0), c("600", 600.0), c("800", 800.0), c("1000", 1000.0),
+            c("1300", 1300.0), c("1600", 1600.0),
+        ],
+        when: When::Now,
+    },
+    Setting {
+        key: "hdr_preset",
+        page: Page::Hdr,
+        label: "HDR preset",
+        about: "A start for your screen: Apple's XDR, an OLED, or DisplayHDR 400. The HDR options below win over it.",
+        target: Target::Hdr(Tune::Preset),
+        choices: &[c("off", 0.0), c("xdr", 1.0), c("oled", 2.0), c("hdr400", 3.0)],
+        when: When::Now,
+    },
+    Setting {
+        key: "hdr_split",
+        page: Page::Hdr,
+        label: "HDR before / after",
+        about: "The left half shows the title's own picture, the right half what the HDR options make of it.",
+        target: Target::Hdr(Tune::Split),
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
         key: "mouse_speed",
         page: Page::Controls,
         label: "Mouse look speed",
@@ -525,7 +637,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "dualsense_audio",
         page: Page::DualSense,
         label: "USB haptics",
-        about: "Trace measures haptic audio without playing it. USB replaces grip rumble on a supported wired pad. Experimental.",
+        about: "Trace measures haptic audio without playing it. USB replaces grip rumble over a cable or Bluetooth. Experimental.",
         target: Target::DualSense(Feedback::Audio),
         choices: &[c("off", 0.0), c("trace", 1.0), c("USB", 2.0)],
         when: When::Now,
@@ -534,7 +646,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "dualsense_gain",
         page: Page::DualSense,
         label: "USB strength",
-        about: "Lower this for gentler USB vibration. Off also mutes the controller speaker.",
+        about: "Lower this for gentler vibration, also on Bluetooth. Off also mutes the controller speaker.",
         target: Target::DualSense(Feedback::Gain),
         choices: STRENGTH,
         when: When::Now,
@@ -543,7 +655,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "dualsense_controller_speaker",
         page: Page::DualSense,
         label: "Controller speaker",
-        about: "Copy supported game sounds to the wired pad. Normal speakers keep game audio. Off mutes all controller speaker sounds.",
+        about: "Copy supported game sounds to the pad. Normal speakers keep game audio. Off mutes all controller speaker sounds.",
         target: Target::DualSense(Feedback::Speaker),
         choices: SWITCH,
         when: When::Now,

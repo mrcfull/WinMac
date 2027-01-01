@@ -22,6 +22,8 @@ Read [docs/macos.md](docs/macos.md) for how the Mac side works and [docs/archite
 
 ## Where help is needed
 
+To test an open PR or continue someone else’s work, see [Testing related pull requests](docs/pr-handoffs.md) for a handoff template and ways to group changes.
+
 - **Picture correctness on Metal.** Metal and the console GPU disagree in small ways. A test that passes on Windows and fails on the Mac usually points at one; fix it in the translator or the GPU layer and add a test.
 - **Speed.** Rosetta, Wine and Metal each cost time. Profiling the frame loop and finding where it goes is valuable.
 - **Memory on 16 GB Macs.**
@@ -43,4 +45,4 @@ Open an issue with your Mac model, macOS version, Game Porting Toolkit version, 
 
 ## Licence
 
-GPL-3.0-or-later. By contributing you agree that your work is shared under the same licence.
+GPL-3.0-or-later. By contributing you agree that your work is shared under the same licence, with the credit term for WinMac in [NOTICE](NOTICE). Name the source of any code that is not your own.

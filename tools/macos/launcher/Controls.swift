@@ -36,7 +36,7 @@ struct Controls: View {
                 }
                 if !custom.isEmpty {
                     HStack(alignment: .firstTextBaseline) {
-                        Image(systemName: "keyboard.badge.exclamationmark").foregroundStyle(.orange)
+                        Image(systemName: "keyboard.badge.exclamationmark").foregroundStyle(warning)
                         Text(custom.count == 1
                              ? "1 key is set by you and differs from the current defaults. New defaults never replace your keys."
                              : "\(custom.count) keys are set by you and differ from the current defaults. New defaults never replace your keys.")
@@ -50,9 +50,12 @@ struct Controls: View {
                             }
                     }
                 }
-                if !resetError.isEmpty { Text(resetError).foregroundStyle(.orange) }
+                if !resetError.isEmpty { Text(resetError).foregroundStyle(warning) }
                 if settings.values["WINMAC_KEYMAP"] != "legacy" {
                     Text("WASD drives. Use the arrows to navigate the phone and Backspace to go back.")
+                }
+                if settings.playstationLayout {
+                    Text("PlayStation layout: the same keys as PC, with Cross, Circle, Square, Triangle, L1/R1 and L2/R2 in the game's button prompts.")
                 }
                 Text("Click the game window to capture the mouse. F6 or Option + Esc releases it. Open settings with F10 or View + Menu.")
                     .foregroundStyle(.secondary)
@@ -105,7 +108,7 @@ private struct BindingEditor: View {
                     Text("Unbound").tag("NONE")
                 }.labelsHidden().frame(width: 175)
             } else {
-                if !map.valid(key) { Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange) }
+                if !map.valid(key) { Image(systemName: "exclamationmark.triangle").foregroundStyle(warning) }
                 TextField("Keys", text: selection).textFieldStyle(.roundedBorder).frame(width: 175)
                     .accessibilityLabel(label(key))
             }
@@ -139,10 +142,10 @@ private struct BindingEditor: View {
                 }
                 Divider()
                 if let bad = map.changed.first(where: { !map.valid($0) }) {
-                    Text("Check the binding for " + label(bad)).foregroundStyle(.orange)
+                    Text("Check the binding for " + label(bad)).foregroundStyle(warning)
                 }
             }
-            if !error.isEmpty { Text(error).foregroundStyle(.orange) }
+            if !error.isEmpty { Text(error).foregroundStyle(warning) }
             HStack {
                 Text("Changes apply on the next launch.").foregroundStyle(.secondary)
                 Spacer()

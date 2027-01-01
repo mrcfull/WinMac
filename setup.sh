@@ -13,6 +13,8 @@ cd "$ROOT"
 [[ -f $ROOT/tools/macos/host-banner.sh ]] && sh "$ROOT/tools/macos/host-banner.sh" "$ROOT" >&2 || true
 say() { print -P "%F{cyan}==>%f $*"; }
 die() { print -P "%F{red}error:%f $*" >&2; exit 1; }
+# Compilers join folders with colons, so one in a folder's name ends the build after half an hour with an unclear error (#824).
+[[ $ROOT != *:* ]] || die "a folder in this path has a colon (:) or, in Finder, a slash (/) in its name, which the build tools cannot read. Rename it and start again: $ROOT"
 
 # 1. The Mac itself.
 [[ $(uname -m) == arm64 ]] || die "this needs an Apple Silicon Mac (M1 or newer)"
@@ -56,6 +58,14 @@ rustup target add x86_64-pc-windows-gnullvm > /dev/null
 # test-wine.sh take this checkout's own target/wine-cx first.
 ALIAS="$HOME/Library/Caches/winmac-macos"
 mkdir -p "$ALIAS" "$ROOT/target"
+# This folder builds from source from here on. A ready-built engine would be started in its place, so it is set aside.
+export WINMAC_PREBUILT=0
+if [[ -f $ROOT/target/engine/engine.json ]]; then
+  aside="$ROOT/target/ready-built-$(date +%Y%m%d-%H%M%S)"
+  say "setting the ready-built engine aside in target/${aside:t}"
+  mkdir "$aside"
+  mv "$ROOT/target/engine" "$ROOT/target/wine-cx" "$aside/"
+fi
 ln -sfn "$ROOT/target" "$ALIAS/target"
 WINE_DIR="$ALIAS/target/wine-cx"
 
@@ -140,7 +150,7 @@ version_out=$(tools/macos/winmac.sh --version) || {
   die "WinMac failed to build or start under Wine. Run tools/macos/winmac.sh --version to see why"
 }
 # Native ARM64 CLI for zero-Wine offline shader warming and pipeline prebuilding.
-cargo build --quiet --release -p winmac || echo "Native ARM64 prebuilder build failed; offline prebuild will fall back to Wine." >&2
+env -u SDKROOT -u CPATH cargo build --quiet --release -p winmac || echo "Native ARM64 prebuilder build failed; offline prebuild will fall back to Wine." >&2
 
 # 8. The native Metal bridge includes the controller implementation.
 # Track both halves of the bridge and exclude the separate test fixtures. A bridge is
@@ -179,12 +189,13 @@ for bridge in target/metal target/metal-speaker-trial; do
 done
 # The optional FSR 4 bridge (tools/macos/fsr4/install.sh), where it is installed: built again with the same rule.
 fsr_bridge=target/metal-fsr4/x86_64-windows/winmac_metal.dll
-if [[ -f $fsr_bridge ]] && bridge_needs_build target/metal-fsr4 tools/macos/fsr4/build.sh; then
+if [[ -f $fsr_bridge ]] && bridge_needs_build target/metal-fsr4 tools/macos/fsr4/build.sh \
+    tools/macos/fsr4/simd_kernels.py tools/metal/fsr4/*; then
   say "building the FSR 4 Metal bridge"
   sh tools/macos/fsr4/install.sh || echo "the FSR 4 bridge failed to build; MetalFX temporal upscales until sh tools/macos/fsr4/install.sh succeeds" >&2
 fi
 
-# Leave the running app intact when the player starts setup from its System page.
+# Leave the running app intact when the player starts setup from its Setup page.
 if [[ ${WINMAC_SKIP_LAUNCHER_BUILD:-0} != 1 ]]; then
   say "building the macOS launcher"
   if bash "./Build Launcher.command"; then
